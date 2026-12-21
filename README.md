@@ -12,6 +12,12 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
    - Creates `E:\dev\worker` and `E:\dev\toolchains` (mirroring `HP-ENVY`'s `E:\dev` layout, falling back to `C:\dev` if `E:\` has less than 20 GB free) with a single shared `cargo-target` directory so multiple branches don't bloat the SSD.
    - Safe to re-run after an SSD swap or Windows reinstall.
 
+## Two-way SSH (`HP-ENVY` ↔ `HP-ENVY-4700U`)
+- Run `setup-main-sshd.ps1` once as Administrator on `HP-ENVY` (includes automatic `winget` fallback to `Microsoft.OpenSSH.Preview` for Windows 11 Insider Preview).
+- `HP-ENVY` connects to `HP-ENVY-4700U` via `ssh worker` (`192.168.86.194`).
+- `HP-ENVY-4700U` connects back to `HP-ENVY` via `ssh main` (`192.168.86.196`).
+- `cluster.json` lists all nodes (`main`, `worker`, and the placeholder `desktop` 2080 Ti node) so agents can see which machines are available and route jobs appropriately.
+
 ## Everyday commands (run from `HP-ENVY`)
 - `.\worker-status.ps1` — Check CPU, RAM, disk space, battery, and installed tools on `HP-ENVY-4700U`.
 - `.\worker-run.ps1 "<command>"` — Run any PowerShell command on `HP-ENVY-4700U`.

@@ -1,0 +1,39 @@
+{
+  "cluster_name": "envy-cluster",
+  "dev_root": "E:\\dev",
+  "nodes": [
+    {
+      "alias": "main",
+      "hostname": "HP-ENVY",
+      "ip": "192.168.86.196",
+      "user": "franz",
+      "status": "online",
+      "cpu": "AMD Ryzen 5 5625U (6C/12T)",
+      "ram_gb": 32,
+      "gpu": "AMD Radeon Vega 7 (iGPU)",
+      "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"]
+    },
+    {
+      "alias": "worker",
+      "hostname": "HP-ENVY-4700U",
+      "ip": "192.168.86.194",
+      "user": "ranzc",
+      "status": "online",
+      "cpu": "AMD Ryzen 7 4700U (8C/8T)",
+      "ram_gb": 16,
+      "gpu": "AMD Radeon Vega 7 (iGPU)",
+      "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"]
+    },
+    {
+      "alias": "desktop",
+      "hostname": "TBD",
+      "ip": "TBD",
+      "user": "franz",
+      "status": "offline",
+      "cpu": "Desktop CPU",
+      "ram_gb": 0,
+      "gpu": "NVIDIA RTX 2080 Ti (11 GB VRAM)",
+      "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"]
+    }
+  ]
+}
