@@ -155,8 +155,11 @@ def add_use(db, pc, part, shift=0.0):
 
 
 def add_result(db, pc, part, shift=0.0):
+    code = int(part[3])
+    if 256 <= code <= 0xFF00 and code % 256 == 0:
+        code //= 256  # Git Bash's way of writing it, in lines from before 2026-12-22 08:00
     return db.execute("insert or ignore into results values(?,?,?,?,?,?,?)",
-                      (pc, part[0], int(part[1]), when(part[2]) - shift, int(part[3]), max(0, int(part[4]) - SSH_OWN), int(part[5]))).rowcount
+                      (pc, part[0], int(part[1]), when(part[2]) - shift, code, max(0, int(part[4]) - SSH_OWN), int(part[5]))).rowcount
 
 
 def local_uses(db, folder=None):

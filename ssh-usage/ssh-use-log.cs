@@ -150,6 +150,7 @@ static class SshUseLog
         string tool = "ssh";
         var whole = ssh; // the process whose exit code counts
         if (at + 1 < up.Count && (up[at + 1].Name == "scp" || up[at + 1].Name == "sftp")) { whole = up[++at]; tool = whole.Name; }
+        else if (Regex.IsMatch(ssh.Line, @"\s-s\s.*\ssftp""?\s*$")) { tool = "scp"; whole = CopyBehind(ssh) ?? ssh; }
         var callers = up.GetRange(at + 1, up.Count - at - 1);
 
         string command = Decode(tool == "ssh" ? ssh.Line : ssh.Line + " " + whole.Line);
@@ -181,6 +182,22 @@ static class SshUseLog
         Append("uses", new[] { now, ssh.Id.ToString(), tool, StartedBy(callers), Clean(script), Clean(project), kind, session });
         if (kind != "art catcher" && kind != "usage tracker")
             Launch(string.Join(" ", new[] { "--watch", now, ssh.Id.ToString(), ssh.Made.ToString(), whole.Id.ToString(), whole.Made.ToString() }));
+    }
+
+    // In Git Bash the link from ssh back to scp is lost. So take the scp or sftp that started just before,
+    // but only if there is exactly one: with several copies at once it could be the wrong one.
+    static Proc CopyBehind(Proc ssh)
+    {
+        Proc found = null;
+        foreach (var name in new[] { "scp", "sftp" })
+            foreach (var p in System.Diagnostics.Process.GetProcessesByName(name))
+            {
+                var c = Look(p.Id);
+                if (c == null || c.Made > ssh.Made || ssh.Made - c.Made > 100000000) continue; // 10 seconds
+                if (found != null) return null;
+                found = c;
+            }
+        return found;
     }
 
     static string Now() { return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"); }
@@ -221,15 +238,34 @@ static class SshUseLog
         throw new InvalidOperationException(); // already gone
     }
 
+    // Programs that belong to Git Bash have its library next to them.
+    static bool FromGitBash(IntPtr process)
+    {
+        var name = new StringBuilder(1024); int n = name.Capacity;
+        if (!QueryFullProcessImageName(process, 0, name, ref n)) return false;
+        string dir = Path.GetDirectoryName(name.ToString());
+        return File.Exists(Path.Combine(dir, "msys-2.0.dll")) || File.Exists(Path.Combine(dir, "cygwin1.dll"));
+    }
+
+    // They end with "code * 256", or with the number of the signal that stopped them.
+    // Turned into what the shell itself would say: the code, or 128 + the signal.
+    static int Translate(int code)
+    {
+        if (code < 0 || code > 0xFFFF) return code;
+        return (code & 0x7F) != 0 ? 128 + (code & 0x7F) : code >> 8;
+    }
+
     static void Watch(string[] a)
     {
         IntPtr ssh = Hold(a[2], a[3]), whole = a[4] == a[2] ? ssh : Hold(a[4], a[5]);
+        bool gitBash = FromGitBash(whole); // only known while it still runs
         WaitForSingleObject(ssh, 0xFFFFFFFF);
         string ended = Now();
         Io io; int code;
         GetProcessIoCounters(ssh, out io); // still readable after the end, as long as it is held open
         WaitForSingleObject(whole, 10000);
         GetExitCodeProcess(whole, out code);
+        if (gitBash) code = Translate(code);
         // ssh reads what it sends and writes what it received
         Append("results", new[] { a[1], a[2], ended, code.ToString(), io.Read.ToString(), io.Written.ToString() });
     }

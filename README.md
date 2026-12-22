@@ -30,7 +30,7 @@ Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup w
 
 What it measures, for the last 30 days or any single day, type or project:
 - **Work done on the worker:** time spent on builds, tests, renders and commands there. Jobs at the same time count once. Copying files is shown apart. The share of Phloem build time comes from the Phloem species tracker, if it is there.
-- **Results:** passed or failed, from the exit code that ssh returns. Runs that were cut short count as neither.
+- **Results:** passed or failed, from the exit code that ssh returns. Runs that were cut short count as neither. Git Bash stores these codes in its own way, so the logger translates them first.
 - **Data moved**, sent and received.
 - **Tokens for these jobs:** *out* is what Claude wrote to start the job, *in* is what was new to read when the result came back. Read from Claude's session logs on `HP-ENVY` and split evenly when one step ran several commands. The cost also includes rereading the conversation. Antigravity does not say which job is its own, so it has no numbers per job.
 - **All AI tokens:** Token Monitor's own totals on both laptops, whatever they were used for.

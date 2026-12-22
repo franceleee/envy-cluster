@@ -28,7 +28,7 @@ KINDS = {"other": "Other command", "interactive": "Terminal session", "usage tra
 ALL_REAL, ALL_AUTO, ALL_UNKNOWN, ALL_FAILED = "All real work", "Automatic check-ins", "Purpose not recorded", "Refused or dropped"
 ANY_DAY, ANY_PROJECT, NO_PROJECT = "All days", "All projects", "No project"
 BY_TIME, BY_COUNT, BY_DATA, BY_TOKENS, BY_COST = "Time worked", "Connections", "Data moved", "Tokens for the jobs", "Cost of the jobs"
-STOPPED = {-1, 130, 143, -1073741510, 3221225786}  # someone pressed Ctrl+C, or the program that ran it cut it short
+STOPPED = {-1, 129, 130, 137, 141, 143, -1073741510, 3221225786}  # someone pressed Ctrl+C, or the program that ran it cut it short
 
 
 def kind_name(kind):
