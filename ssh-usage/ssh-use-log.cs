@@ -5,7 +5,10 @@
 // looked at in memory to pick a label (build, test, sync, ...).
 // Whatever goes wrong here is ignored on purpose: tracking must never get in the way of ssh.
 //
-// Line: time (UTC) | process id | tool | started by | script | project | kind
+// uses\DATE.tsv:    time (UTC) | process id | tool | started by | script | project | kind | Claude session
+//
+// Then it starts a second copy of itself that waits for the connection to end and measures it:
+// results\DATE.tsv: time and process id from above | end time (UTC) | exit code | bytes sent | bytes received
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -24,6 +27,22 @@ static class SshUseLog
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr p, out long made, out long ended, out long kernel, out long user);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr p, int flags, StringBuilder name, ref int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Io { public ulong ReadOps, WriteOps, OtherOps, Read, Written, Other; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct StartInfo
+    {
+        public int Size; public string R1, Desktop, Title; public int X, Y, W, H, CharsX, CharsY, Fill, Flags;
+        public short Show, R2; public IntPtr R3, In, Out, Err;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Started { public IntPtr Process, Thread; public int Id, ThreadId; }
+    [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr p, out Io io);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr p, out int code);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string app, StringBuilder line, IntPtr a, IntPtr b, bool inherit, int flags, IntPtr env, string dir, ref StartInfo si, out Started p);
 
     class Proc { public int Id; public string Name = ""; public string Line = ""; public long Made; public int Parent; }
 
@@ -129,10 +148,11 @@ static class SshUseLog
         var ssh = up[at];
         if (Regex.IsMatch(ssh.Line, @"^(""[^""]*""|\S+)\s+(-\S+\s+)*-G\b")) return; // only prints settings
         string tool = "ssh";
-        if (at + 1 < up.Count && (up[at + 1].Name == "scp" || up[at + 1].Name == "sftp")) tool = up[++at].Name;
+        var whole = ssh; // the process whose exit code counts
+        if (at + 1 < up.Count && (up[at + 1].Name == "scp" || up[at + 1].Name == "sftp")) { whole = up[++at]; tool = whole.Name; }
         var callers = up.GetRange(at + 1, up.Count - at - 1);
 
-        string command = Decode(ssh.Line);
+        string command = Decode(tool == "ssh" ? ssh.Line : ssh.Line + " " + whole.Line);
         string script = "";
         foreach (var p in callers)
         {
@@ -153,12 +173,24 @@ static class SshUseLog
             if (m.Success && !Has(m.Groups[1].Value, @"\.(exe|ps1|py)$")) { project = m.Groups[1].Value; break; }
         }
 
-        string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "uses");
+        // Claude names its session to the commands it runs. It lets the collector look up the tokens.
+        string session = Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID") ?? "";
+        if (!Regex.IsMatch(session, "^[0-9a-fA-F-]{8,64}$")) session = "";
+
+        string now = Now();
+        Append("uses", new[] { now, ssh.Id.ToString(), tool, StartedBy(callers), Clean(script), Clean(project), kind, session });
+        if (kind != "art catcher" && kind != "usage tracker")
+            Launch(string.Join(" ", new[] { "--watch", now, ssh.Id.ToString(), ssh.Made.ToString(), whole.Id.ToString(), whole.Made.ToString() }));
+    }
+
+    static string Now() { return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"); }
+
+    static void Append(string folder, string[] parts)
+    {
+        string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, folder);
         Directory.CreateDirectory(dir);
-        var now = DateTime.UtcNow;
-        string line = string.Join("\t", new[] { now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"), ssh.Id.ToString(), tool, StartedBy(callers), Clean(script), Clean(project), kind }) + "\n";
-        byte[] bytes = Encoding.UTF8.GetBytes(line);
-        string file = Path.Combine(dir, now.ToString("yyyy-MM-dd") + ".tsv");
+        byte[] bytes = Encoding.UTF8.GetBytes(string.Join("\t", parts) + "\n");
+        string file = Path.Combine(dir, DateTime.UtcNow.ToString("yyyy-MM-dd") + ".tsv");
         for (int i = 0; i < 20; i++)
         {
             try { using (var f = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.Read)) f.Write(bytes, 0, bytes.Length); return; }
@@ -166,9 +198,45 @@ static class SshUseLog
         }
     }
 
-    static int Main()
+    // Starts the second copy with no window and, importantly, without passing on ssh's open pipes:
+    // whoever reads ssh's output would otherwise wait for this process too.
+    static void Launch(string arguments)
     {
-        try { Run(); } catch { }
+        string me = System.Reflection.Assembly.GetExecutingAssembly().Location;
+        foreach (int flags in new[] { 0x08000000 | 0x01000000, 0x08000000 }) // no window, first try to leave the caller's job
+        {
+            var si = new StartInfo(); si.Size = Marshal.SizeOf(si);
+            Started p;
+            if (!CreateProcess(me, new StringBuilder("\"" + me + "\" " + arguments), IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, Path.GetDirectoryName(me), ref si, out p)) continue;
+            CloseHandle(p.Thread); CloseHandle(p.Process);
+            return;
+        }
+    }
+
+    static IntPtr Hold(string id, string made)
+    {
+        IntPtr h = OpenProcess(0x1000 | 0x100000, false, int.Parse(id)); // limited query, and wait
+        long m, x, y, z;
+        if (h != IntPtr.Zero && GetProcessTimes(h, out m, out x, out y, out z) && m.ToString() == made) return h;
+        throw new InvalidOperationException(); // already gone
+    }
+
+    static void Watch(string[] a)
+    {
+        IntPtr ssh = Hold(a[2], a[3]), whole = a[4] == a[2] ? ssh : Hold(a[4], a[5]);
+        WaitForSingleObject(ssh, 0xFFFFFFFF);
+        string ended = Now();
+        Io io; int code;
+        GetProcessIoCounters(ssh, out io); // still readable after the end, as long as it is held open
+        WaitForSingleObject(whole, 10000);
+        GetExitCodeProcess(whole, out code);
+        // ssh reads what it sends and writes what it received
+        Append("results", new[] { a[1], a[2], ended, code.ToString(), io.Read.ToString(), io.Written.ToString() });
+    }
+
+    static int Main(string[] a)
+    {
+        try { if (a.Length == 6 && a[0] == "--watch") Watch(a); else Run(); } catch { }
         return 0;
     }
 }

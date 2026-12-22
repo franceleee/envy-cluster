@@ -26,9 +26,14 @@ if (-not $Uninstall) {
     $exe = Join-Path $dir "ssh-use-log.exe"
     $source = "$PSScriptRoot\ssh-use-log.cs"
     if (-not (Test-Path $exe) -or (Get-Item $source).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
-        & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize /platform:x64 /target:exe "/out:$exe" $source
+        $fresh = Join-Path $dir "fresh.exe"
+        & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize /platform:x64 /target:exe "/out:$fresh" $source
         if ($LASTEXITCODE -ne 0) { throw "Could not build the logger" }
+        # The old one may be busy measuring a connection. A running program cannot be overwritten, but it can be renamed.
+        if (Test-Path $exe) { Move-Item $exe (Join-Path $dir "old-$(Get-Date -Format yyyyMMddHHmmss).exe") }
+        Move-Item $fresh $exe
     }
+    Get-ChildItem $dir -Filter "old-*.exe" | Remove-Item -ErrorAction SilentlyContinue
     $new += "`n$mark`nMatch host $other exec `"$($exe.Replace('\', '/'))`"`n"
 }
 if ($new -ne $text) {

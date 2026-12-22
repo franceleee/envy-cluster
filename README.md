@@ -27,9 +27,19 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 
 ## Is it being used? (`ssh-usage`)
 Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup was used today, shows real work per day, and lists every connection. A new connection from `HP-ENVY` shows up within seconds and is confirmed from the worker's log about 20 seconds later.
+
+What it measures, for the last 30 days or any single day, type or project:
+- **Work done on the worker:** time spent on builds, tests, renders and commands there. Jobs at the same time count once. Copying files is shown apart. The share of Phloem build time comes from the Phloem species tracker, if it is there.
+- **Results:** passed or failed, from the exit code that ssh returns. Runs that were cut short count as neither.
+- **Data moved**, sent and received.
+- **Tokens for these jobs:** *out* is what Claude wrote to start the job, *in* is what was new to read when the result came back. Read from Claude's session logs on `HP-ENVY` and split evenly when one step ran several commands. The cost also includes rereading the conversation. Antigravity does not say which job is its own, so it has no numbers per job.
+- **All AI tokens:** Token Monitor's own totals on both laptops, whatever they were used for.
+- **Processor in use:** average load of each laptop, all programs together.
+
+Parts:
 - `app.pyw` is the window (Python and tkinter, nothing to install). `python app.pyw --demo FILE` opens another database without contacting the laptops.
 - `collect.py` reads the SSH login logs of both laptops and matches them with the notes below. The scheduled task `SSH usage tracker` runs it every hour. The history is in `E:\dev\ssh-usage\ssh-usage.db` on `HP-ENVY`, not in this repo.
-- `ssh-use-log.cs` notes what each connection is for (build, test, sync, file copy...), who started it and which project. It is started by a `Match` line at the end of the ssh config on both laptops. Commands are never stored, and if the logger is missing ssh still connects.
+- `ssh-use-log.cs` notes what each connection is for (build, test, sync, file copy...), who started it and which project, then waits for it to end to note the exit code and data size. It is started by a `Match` line at the end of the ssh config on both laptops. Commands are never stored, and if the logger is missing ssh still connects.
 - The Phloem Art Catcher is left out of the numbers. One sync counts as three connections.
 - Turn on: `.\ssh-usage\install.ps1` on `HP-ENVY` (does both laptops). Turn off: add `-Uninstall`.
 - After changing a file in `ssh-usage`, run `install.ps1` again (`-ThisPcOnly` is enough for the app). The installed copies are in `E:\dev\ssh-usage` and `E:\dev\worker\ssh-usage`.
