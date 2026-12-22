@@ -50,7 +50,8 @@ Write-Host "  Firewall rule active (TCP 22, Private LAN only)." -ForegroundColor
 
 # 4. Set PowerShell as default SSH shell
 Write-Host "[4/6] Setting PowerShell as default SSH shell..."
-$pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+# Skip the Microsoft Store alias (WindowsApps\pwsh.exe): it is a 0-byte shortcut that sshd cannot run commands through.
+$pwsh = Get-Command pwsh.exe -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike "*\WindowsApps\*" } | Select-Object -First 1
 $shellPath = if ($pwsh) { $pwsh.Source } else { "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" }
 New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value $shellPath -PropertyType String -Force | Out-Null
 Write-Host "  Default SSH shell: $shellPath" -ForegroundColor Green
