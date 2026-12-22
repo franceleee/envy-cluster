@@ -24,3 +24,11 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\worker-sync.ps1` — Fast-sync `Phloem-v2-rebuild` to the worker (skips `target\` and `.godot\`).
 - `.\worker-check.ps1` — Sync code, run Rust build + tests + Godot headless `verify_demo.gd` on the worker, and pull `worker_demo.png` back.
 - `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously.
+
+## Is it being used? (`ssh-usage`)
+Every hour, `HP-ENVY` reads the SSH login logs of both laptops and updates **SSH Usage** in Obsidian (`AI/Projects/Envy Cluster`). The first line says whether the setup was used today.
+- `ssh-use-log.cs` notes what each connection is for (build, test, sync, file copy...), who started it and which project. It is started by a `Match` line at the end of the ssh config on both laptops. Commands are never stored, and if the logger is missing ssh still connects.
+- `collect.py` reads both logs, matches logins with those notes and writes the note. The history is in `E:\dev\ssh-usage\ssh-usage.db` on `HP-ENVY`, not in this repo.
+- The Phloem Art Catcher is left out of the numbers.
+- Turn on: `.\ssh-usage\install.ps1` on `HP-ENVY` (does both laptops). Turn off: add `-Uninstall`.
+- After changing a file in `ssh-usage`, run `install.ps1` again. The installed copies are in `E:\dev\ssh-usage` and `E:\dev\worker\ssh-usage`.
