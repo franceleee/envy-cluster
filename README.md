@@ -26,9 +26,10 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously.
 
 ## Is it being used? (`ssh-usage`)
-Every hour, `HP-ENVY` reads the SSH login logs of both laptops and updates **SSH Usage** in Obsidian (`AI/Projects/Envy Cluster`). The first line says whether the setup was used today.
+Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup was used today, shows real work per day, and lists every connection. A new connection from `HP-ENVY` shows up within seconds and is confirmed from the worker's log about 20 seconds later.
+- `app.pyw` is the window (Python and tkinter, nothing to install). `python app.pyw --demo FILE` opens another database without contacting the laptops.
+- `collect.py` reads the SSH login logs of both laptops and matches them with the notes below. The scheduled task `SSH usage tracker` runs it every hour. The history is in `E:\dev\ssh-usage\ssh-usage.db` on `HP-ENVY`, not in this repo.
 - `ssh-use-log.cs` notes what each connection is for (build, test, sync, file copy...), who started it and which project. It is started by a `Match` line at the end of the ssh config on both laptops. Commands are never stored, and if the logger is missing ssh still connects.
-- `collect.py` reads both logs, matches logins with those notes and writes the note. The history is in `E:\dev\ssh-usage\ssh-usage.db` on `HP-ENVY`, not in this repo.
-- The Phloem Art Catcher is left out of the numbers.
+- The Phloem Art Catcher is left out of the numbers. One sync counts as three connections.
 - Turn on: `.\ssh-usage\install.ps1` on `HP-ENVY` (does both laptops). Turn off: add `-Uninstall`.
-- After changing a file in `ssh-usage`, run `install.ps1` again. The installed copies are in `E:\dev\ssh-usage` and `E:\dev\worker\ssh-usage`.
+- After changing a file in `ssh-usage`, run `install.ps1` again (`-ThisPcOnly` is enough for the app). The installed copies are in `E:\dev\ssh-usage` and `E:\dev\worker\ssh-usage`.

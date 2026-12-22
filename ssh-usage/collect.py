@@ -1,23 +1,22 @@
-"""Answers "is the SSH setup being used?" and writes the answer to Obsidian.
+"""Collects how the SSH setup between the two laptops is used. app.pyw shows it.
 
-  python collect.py            fetch new entries from both PCs, then update the note
-  python collect.py --print    the same, and print the note
+  python collect.py            fetch new entries from both PCs
+  python collect.py --print    the same, and say whether it was used today
 
 Runs every hour on HP-ENVY as the scheduled task "SSH usage tracker". It reads two things on each PC:
   1. the SSH server's own Windows log: every login, whoever or whatever made it
   2. the lines ssh-use-log.exe wrote: what each connection was for
 Everything ends up in ssh-usage.db next to the installed copy of this file. No commands are stored.
 """
-import base64, collections, json, os, re, sqlite3, subprocess, sys
-from datetime import datetime, timedelta, timezone
+import base64, glob, os, re, sqlite3, subprocess, sys
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "ssh-usage.db")
-NOTE = r"H:\My Drive\franz\AI\Projects\Envy Cluster\SSH Usage.md"
 SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
 PCS = {"main": "HP-ENVY", "worker": "HP-ENVY-4700U"}
 USES = {"main": r"E:\dev\ssh-usage\uses", "worker": r"E:\dev\worker\ssh-usage\uses"}
-LEFT_OUT = "art catcher"  # Franz: does not count as use of the setup, so it never reaches the note
+LEFT_OUT = "art catcher"  # Franz: does not count as use of the setup, so it is never shown
 AUTOMATIC = {"species tracker", "usage tracker"}
 UNKNOWN = "not recorded"
 NO_WINDOW = 0x08000000
@@ -42,12 +41,14 @@ def when(text):
     return datetime.fromisoformat(text).timestamp()
 
 
-def open_db():
-    db = sqlite3.connect(DB, timeout=30)
+def open_db(path=DB):
+    db = sqlite3.connect(path, timeout=30)
     db.executescript("""
       create table if not exists logins(server text, raw_time text, port int, time real, ended real, ok int, primary key(server, raw_time, port));
       create table if not exists uses(pc text, raw_time text, pid int, time real, tool text, started_by text, script text, project text, kind text, primary key(pc, raw_time, pid));
-      create table if not exists meta(key text primary key, value text);""")
+      create table if not exists meta(key text primary key, value text);
+      create index if not exists logins_time on logins(server, time);
+      create index if not exists uses_time on uses(pc, time);""")
     return db
 
 
@@ -94,6 +95,35 @@ def fetch(db, pc):
     return None
 
 
+def fetch_all(db, pc):
+    """fetch, saved as one step. Also remembers whether the PC answered, for the app."""
+    asked = datetime.now().timestamp()
+    with db:
+        problem = fetch(db, pc)
+        keep(db, f"tried_{pc}", asked)
+        keep(db, f"problem_{pc}", problem or "")
+        if not problem:
+            keep(db, f"read_ts_{pc}", asked)
+    return problem
+
+
+def local_uses(db, folder=None):
+    """Reads this PC's own purpose notes straight from disk, so the app sees a new use at once.
+    Returns how many new ones there are, without automatic ones."""
+    new, since = 0, meta(db, "uses_main", "2000-01-01")
+    with db:
+        for path in sorted(glob.glob(os.path.join(folder or USES["main"], "*.tsv"))):
+            if os.path.basename(path)[:10] < since:
+                continue
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    part = line.rstrip("\n").split("\t")
+                    if len(part) == 7 and line.endswith("\n"):
+                        added = db.execute("insert or ignore into uses values(?,?,?,?,?,?,?,?,?)", ("main", part[0], int(part[1]), when(part[0]), *part[2:])).rowcount
+                        new += added and part[6] not in AUTOMATIC and part[6] != LEFT_OUT
+    return new
+
+
 def event(db, pc, raw, t, text):
     m = re.search(r"port (\d+)", text)
     if not m or "listening" in text:
@@ -103,111 +133,56 @@ def event(db, pc, raw, t, text):
         db.execute("insert or ignore into logins values(?,?,?,?,null,1)", (pc, raw, port, t))
         return
     row = db.execute("select rowid, ok, ended from logins where server=? and port=? and time<=? order by time desc limit 1", (pc, port, t + 1)).fetchone()
-    if row and row[1] and row[2] is None:
-        db.execute("update logins set ended=? where rowid=?", (t, row[0]))
+    if row and row[1] and (row[2] is None or abs(row[2] - t) < 5):  # one ending can take two lines
+        if row[2] is None:
+            db.execute("update logins set ended=? where rowid=?", (t, row[0]))
     elif re.search(r"Failed |Invalid user|preauth|authenticating|Connection (closed|reset) by", text):
         # several lines about one refused attempt share the port
         if not db.execute("select 1 from logins where server=? and port=? and abs(time-?)<120", (pc, port, t)).fetchone():
             db.execute("insert or ignore into logins values(?,?,?,?,?,0)", (pc, raw, port, t, t))
 
 
-def joined(db):
-    """Every login with the purpose noted for it on the PC it came from. Art Catcher logins are dropped."""
-    out = []
+def joined(db, since=0):
+    """Every login since then, with the purpose noted for it on the PC it came from.
+    Second result: uses noted after the worker was last read, whose login is still to be confirmed.
+    Art Catcher logins are dropped."""
+    out, waiting_for_log = [], []
     for server, client in (("worker", "main"), ("main", "worker")):
-        uses = db.execute("select time, tool, started_by, script, project, kind from uses where pc=? order by time", (client,)).fetchall()
+        uses = db.execute("select time, tool, started_by, script, project, kind from uses where pc=? and time>=? order by time", (client, since - 15)).fetchall()
+        read = float(meta(db, f"read_ts_{server}", 0))
         i, waiting = 0, []
-        for t, ended, ok in db.execute("select time, ended, ok from logins where server=? order by time", (server,)):
+        for t, ended, ok in db.execute("select time, ended, ok from logins where server=? and time>=? order by time", (server, since)):
             while i < len(uses) and uses[i][0] <= t + 3:
                 waiting.append(uses[i]); i += 1
-            waiting = [u for u in waiting if u[0] >= t - 15]
-            use = min(waiting, key=lambda u: abs(t - 0.4 - u[0])) if waiting and ok else None
+            waiting = [u for u in waiting if u[0] >= t - 15 or u[0] > read - 5]
+            near = [u for u in waiting if u[0] >= t - 15] if ok else []
+            use = min(near, key=lambda u: abs(t - 0.4 - u[0])) if near else None
             if use:
                 waiting.remove(use)
             tool, by, script, project, kind = use[1:] if use else ("", "", "", "", UNKNOWN)
             if kind == LEFT_OUT:
                 continue
-            out.append(dict(time=t, server=server, ok=ok, secs=max(0, ended - t) if ended else 0, kind=kind, by=by, project=project))
-    return sorted(out, key=lambda r: r["time"])
+            out.append(dict(time=t, server=server, ok=ok, secs=max(0, ended - t) if ended else None, kind=kind, by=by, project=project, sure=True))
+        for u in waiting + uses[i:]:
+            if u[0] > read - 5 and u[5] != LEFT_OUT:
+                waiting_for_log.append(dict(time=u[0], server=server, ok=1, secs=None, kind=u[5], by=u[2], project=u[4], sure=False))
+    return sorted(out, key=lambda r: r["time"]), sorted(waiting_for_log, key=lambda r: r["time"])
 
 
-def span(secs):
-    return f"{secs:.0f} s" if secs < 90 else f"{secs / 60:.0f} min" if secs < 5400 else f"{secs / 3600:.1f} h"
-
-
-def report(db, problems):
-    rows = joined(db)
-    now = datetime.now()
-    today = now.strftime("%Y-%m-%d")
-    for r in rows:
-        r["day"] = datetime.fromtimestamp(r["time"]).strftime("%Y-%m-%d")
-        r["group"] = "failed" if not r["ok"] else "auto" if r["kind"] in AUTOMATIC else "unknown" if r["kind"] == UNKNOWN else "real"
-    real = [r for r in rows if r["group"] == "real"]
-    here = [r for r in real if r["day"] == today]
-    if here:
-        top = f"**Used today: yes, {len(here)} times for real work.**"
-    elif real:
-        top = "**Used today: not for real work so far.**"
-    else:
-        top = "**No real work recorded yet.**"
-    if real:
-        r = real[-1]
-        top += f" Last use: {datetime.fromtimestamp(r['time']):%Y-%m-%d %H:%M}, {r['kind']}" + (f" for {r['project']}" if r["project"] else "") + (f", started by {r['by']}" if r["by"] else "") + "."
-
-    days = collections.defaultdict(collections.Counter)
-    for r in rows:
-        days[r["day"]][r["group"]] += 1
-        if r["group"] == "real":
-            days[r["day"]]["to_" + r["server"]] += 1
-            days[r["day"]]["secs"] += r["secs"]
-    out = ["---", "tags:", "  - homelab", "  - networking", 'author: "[[Franz]]"', "---", "# SSH Usage", "",
-           "Is the SSH link between the two laptops being used? Updated every hour by a script, so do not edit by hand.", "", top, ""]
-    out += [f"> [!warning] {p}. The numbers below may be behind." for p in problems] + ([""] if problems else [])
-    out += ["## By day, last 14 days with activity", "| day | real work | time connected | to the worker | to HP-ENVY | automatic check-ins | purpose not recorded | refused or dropped |", "|---|---|---|---|---|---|---|---|"]
-    for d in sorted(days, reverse=True)[:14]:
-        c = days[d]
-        out.append(f"| {d} | **{c['real']}** | {span(c['secs'])} | {c['to_worker']} | {c['to_main']} | {c['auto']} | {c['unknown']} | {c['failed']} |")
-
-    week = (now - timedelta(days=6)).strftime("%Y-%m-%d")
-    for title, groups in (("What the real work was, last 7 days", {"real"}), ("Automatic check-ins, last 7 days", {"auto"})):
-        sums = collections.defaultdict(lambda: [0, 0.0, 0.0])
-        for r in rows:
-            if r["group"] in groups and r["day"] >= week:
-                s = sums[(r["kind"], r["project"] or "-", r["by"] or "-", PCS[r["server"]])]
-                s[0] += 1; s[1] += r["secs"]; s[2] = r["time"]
-        out += ["", "## " + title, "| what | project | started by | ran on | times | time connected | last |", "|---|---|---|---|---|---|---|"]
-        for k, s in sorted(sums.items(), key=lambda x: -x[1][0])[:25]:
-            out.append("| " + " | ".join(x.replace("|", "/") for x in k) + f" | {s[0]} | {span(s[1])} | {datetime.fromtimestamp(s[2]):%m-%d %H:%M} |")
-        if not sums:
-            out.append("| nothing yet | | | | | | |")
-    out += ["", "## How to read it",
-            "- **Real work** is one connection each: a build, test, sync, file copy or command. One sync makes three connections.",
-            "- **Automatic check-ins** are the species tracker and this tracker. They do not count as real work.",
-            "- **The Art Catcher is left out** of every number, except for old logins under *purpose not recorded*, where it cannot be told apart.",
-            "- **Purpose not recorded:** the login happened, but nothing said what it was for. That is every login before the tracker was turned on (2026-12-22).",
-            "- Commands are never stored, only the kind of work.",
-            f"- Last read: HP-ENVY {meta(db, 'read_main', 'never')}, HP-ENVY-4700U {meta(db, 'read_worker', 'never')}.",
-            "", "Scripts: `ssh-usage` in https://github.com/franceleee/envy-cluster. Related: [[Two-Laptop LAN Worker Cluster]]", ""]
-    return "\n".join(out)
+def group(row):
+    return "failed" if not row["ok"] else "auto" if row["kind"] in AUTOMATIC else "unknown" if row["kind"] == UNKNOWN else "real"
 
 
 def main():
     db = open_db()
-    problems = []
-    for pc in PCS:
-        with db:
-            p = fetch(db, pc)
-        if p:
-            problems.append(p)
-    text = report(db, problems)
-    if os.path.isdir(os.path.dirname(NOTE)):
-        with open(NOTE + ".tmp", "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        os.replace(NOTE + ".tmp", NOTE)
+    problems = [p for p in (fetch_all(db, pc) for pc in PCS) if p]
     if "--print" in sys.argv:
-        sys.stdout.reconfigure(encoding="utf-8")
-        print(text)
-    return 1 if "main" in str(problems) else 0
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        real = [r for r in joined(db, midnight)[0] if group(r) == "real"]
+        print(f"Used today: yes, {len(real)} times for real work" if real else "Used today: not for real work so far")
+        for p in problems:
+            print("Problem:", p)
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 # Turns the SSH usage tracker on for the PC it runs on. Safe to run again. No admin rights needed.
 #   .\install.ps1              on HP-ENVY: installs here, then on the worker through ssh
+#   .\install.ps1 -ThisPcOnly  leaves the worker alone, enough after a change to the app
 #   .\install.ps1 -Uninstall   the same, but takes the tracking out again (the recorded history stays)
 #
 # The installed copy lives outside the repo, so switching branches does not stop the tracking.
@@ -23,8 +24,11 @@ if (-not $Uninstall) {
     # 2. The logger, built with the compiler that comes with Windows
     New-Item -ItemType Directory $dir -Force | Out-Null
     $exe = Join-Path $dir "ssh-use-log.exe"
-    & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize /platform:x64 /target:exe "/out:$exe" "$PSScriptRoot\ssh-use-log.cs"
-    if ($LASTEXITCODE -ne 0) { throw "Could not build the logger" }
+    $source = "$PSScriptRoot\ssh-use-log.cs"
+    if (-not (Test-Path $exe) -or (Get-Item $source).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
+        & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize /platform:x64 /target:exe "/out:$exe" $source
+        if ($LASTEXITCODE -ne 0) { throw "Could not build the logger" }
+    }
     $new += "`n$mark`nMatch host $other exec `"$($exe.Replace('\', '/'))`"`n"
 }
 if ($new -ne $text) {
@@ -33,18 +37,27 @@ if ($new -ne $text) {
     [IO.File]::WriteAllText($config, $new)   # writes into the same file, so its permissions stay
 }
 
-# 3. The hourly update, on HP-ENVY only
+# 3. The app, its Start menu icon and the hourly reading, on HP-ENVY only
 if ($isMain) {
+    $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "SSH Usage.lnk"
     if ($Uninstall) {
         Unregister-ScheduledTask $task -Confirm:$false -ErrorAction SilentlyContinue
+        if (Test-Path $shortcut) { Remove-Item $shortcut }
     } else {
-        Copy-Item "$PSScriptRoot\collect.py" $dir -Force
+        Copy-Item "$PSScriptRoot\collect.py", "$PSScriptRoot\app.pyw", "$PSScriptRoot\ssh-usage.ico" $dir -Force
         $python = (Get-Command pythonw.exe).Source
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+        $link.TargetPath = $python
+        $link.Arguments = "`"$dir\app.pyw`""
+        $link.WorkingDirectory = $dir
+        $link.IconLocation = "$dir\ssh-usage.ico"
+        $link.Description = "Shows whether the SSH setup between the two laptops is being used"
+        $link.Save()
         $action = New-ScheduledTaskAction -Execute $python -Argument "`"$dir\collect.py`"" -WorkingDirectory $dir
         $start = (Get-Date).Date.AddHours((Get-Date).Hour + 1)
         $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Hours 1)
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-        Register-ScheduledTask $task -Action $action -Trigger $trigger -Settings $settings -Description "Reads the SSH logs of both laptops and updates SSH Usage in Obsidian." -Force | Out-Null
+        Register-ScheduledTask $task -Action $action -Trigger $trigger -Settings $settings -Description "Reads the SSH logs of both laptops for the SSH Usage app." -Force | Out-Null
     }
 }
 Write-Output "${env:COMPUTERNAME}: tracking is $(if ($Uninstall) { 'off' } else { 'on' })"
