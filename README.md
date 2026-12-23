@@ -79,7 +79,7 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 **How the Phloem checks work**
 - Each PC compiles for itself, because the test programs only work in the folder they were compiled in. That is always the same folder, `data\cache\phloem\project`: compiling after a small change takes seconds there, in a new folder a minute. It takes about 2.5 GB per PC.
 - The tests are split into 24 shares. The ones that were slow last time (`data\phloem-slow-tests.txt`) start first. At the end the pool compares the list of all tests with what really ran, so a forgotten test fails the batch.
-- Every Godot check gets its own `saves` folder. In a shared one `verify_setup` fails now and then, because `verify_game` saves a test game just when the other looks whether nothing was saved.
+- Every Godot check gets its own `saves` folder. In a shared one `verify_setup` of Phloem before 0.3.32 fails now and then, because `verify_game` saves a test game just when the other looks whether nothing was saved.
 - `HP-ENVY` compiles with the GNU version of Rust and the worker with Microsoft's, so a test that depends on one of them shows up. A build can come from either, the game loads both.
 
 **How it works**
