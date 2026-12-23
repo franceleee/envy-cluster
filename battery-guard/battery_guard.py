@@ -221,14 +221,11 @@ def write_heartbeat(
     tmp.replace(HEARTBEAT_PATH)
 
 
-def run_controller(cfg: dict[str, Any], once: bool = False, dry_run: bool = False) -> int:
-    plug_cfg = PlugConfig.from_dict(cfg["plug"])
-    plug = TuyaPlug(plug_cfg)
-
+def parse_runtime_settings(cfg: dict[str, Any]) -> tuple[ControllerThresholds, WorkloadConfig, int, int]:
     th_raw = cfg.get("thresholds", {})
     thresholds = ControllerThresholds(
-        low_pct=float(th_raw.get("low_pct", 40.0)),
-        high_pct=float(th_raw.get("high_pct", 70.0)),
+        low_pct=float(th_raw.get("low_pct", 45.0)),
+        high_pct=float(th_raw.get("high_pct", 55.0)),
         emergency_floor_pct=float(th_raw.get("emergency_floor_pct", 25.0)),
         min_switch_interval_seconds=int(th_raw.get("min_switch_interval_seconds", 120)),
     )
@@ -236,30 +233,70 @@ def run_controller(cfg: dict[str, Any], once: bool = False, dry_run: bool = Fals
     wl_raw = cfg.get("workload", {})
     workload_cfg = WorkloadConfig(
         cpu_override_pct=float(wl_raw.get("cpu_override_pct", 55.0)),
-        cpu_sustain_seconds=int(wl_raw.get("cpu_sustain_seconds", 60)),
+        cpu_sustain_seconds=int(wl_raw.get("cpu_sustain_seconds", 10)),
         cpu_cooldown_seconds=int(wl_raw.get("cpu_cooldown_seconds", 180)),
     )
 
     poll_raw = cfg.get("polling", {})
-    interval_s = int(poll_raw.get("interval_seconds", 30))
+    interval_s = max(5, int(poll_raw.get("interval_seconds", 10)))
     refresh_s = int(poll_raw.get("countdown_refresh_seconds", 600))
+    return thresholds, workload_cfg, interval_s, refresh_s
+
+
+def set_charge_band(cfg_path: Path, low_pct: float, high_pct: float) -> int:
+    if not (25.0 <= low_pct < high_pct <= 100.0):
+        raise ValueError(f"Invalid band {low_pct}%-{high_pct}%: must satisfy 25 <= low < high <= 100")
+    cfg = load_config(cfg_path)
+    cfg.setdefault("thresholds", {})
+    cfg["thresholds"]["low_pct"] = round(float(low_pct), 1)
+    cfg["thresholds"]["high_pct"] = round(float(high_pct), 1)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    print(f"Updated charge band in {cfg_path.name}: {low_pct:.1f}% - {high_pct:.1f}% (hot-reloads automatically)")
+    return 0
+
+
+def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_run: bool = False) -> int:
+    plug_cfg = PlugConfig.from_dict(cfg["plug"])
+    plug = TuyaPlug(plug_cfg)
+    thresholds, workload_cfg, interval_s, refresh_s = parse_runtime_settings(cfg)
+    last_cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else 0.0
 
     state = ControllerState()
     cpu_sampler = CpuLoadSampler()
-    cpu_window: deque[float] = deque(maxlen=3)
+    cpu_window: deque[float] = deque(maxlen=2)
 
     log.info(
-        "Starting Battery Guard on %s (plug=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%, dry_run=%s)",
+        "Starting Battery Guard on %s (plug=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds, dry_run=%s)",
         socket.gethostname(),
         plug_cfg.name,
         thresholds.low_pct,
         thresholds.high_pct,
         workload_cfg.cpu_override_pct,
+        workload_cfg.cpu_sustain_seconds,
+        interval_s,
         dry_run,
     )
 
     while True:
         now = time.time()
+        # Hot-reload thresholds/workload/polling if config.local.json changed on disk.
+        try:
+            if cfg_path.exists():
+                mtime = cfg_path.stat().st_mtime
+                if mtime != last_cfg_mtime:
+                    new_cfg = load_config(cfg_path)
+                    thresholds, workload_cfg, interval_s, refresh_s = parse_runtime_settings(new_cfg)
+                    last_cfg_mtime = mtime
+                    log.info(
+                        "Reloaded config: band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds",
+                        thresholds.low_pct,
+                        thresholds.high_pct,
+                        workload_cfg.cpu_override_pct,
+                        workload_cfg.cpu_sustain_seconds,
+                        interval_s,
+                    )
+        except Exception as exc:
+            log.warning("Config hot-reload failed (keeping previous settings): %s", exc)
         telemetry: Optional[BatteryTelemetry] = None
         try:
             telemetry = read_battery_local()
@@ -400,6 +437,8 @@ def show_status(cfg_path: Path) -> int:
     if cfg_path.exists():
         try:
             cfg = load_config(cfg_path)
+            th, wl, poll_s, _ = parse_runtime_settings(cfg)
+            print(f"Band:       {th.low_pct:.0f}% - {th.high_pct:.0f}% (heavy CPU >= {wl.cpu_override_pct:.0f}% for {wl.cpu_sustain_seconds}s -> AC ON, poll {poll_s}s)")
             plug = TuyaPlug(PlugConfig.from_dict(cfg["plug"]))
             is_on, dps, _ = plug.status()
             print(f"Plug:       {plug.cfg.name} ({plug._resolved_ip or plug.cfg.ip}) -> {'ON' if is_on else 'OFF'} | DPS={dps}")
@@ -434,11 +473,14 @@ def main() -> int:
     parser.add_argument("--probe", action="store_true", help="Probe configured WP6 plug and print DPS map")
     parser.add_argument("--force-on", action="store_true", help="Set manual override: keep plug ON")
     parser.add_argument("--force-off", action="store_true", help="Set manual override: keep plug OFF")
-    parser.add_argument("--auto", action="store_true", help="Clear manual override and return to 40%%-70%% auto mode")
+    parser.add_argument("--auto", action="store_true", help="Clear manual override and return to auto charge band")
+    parser.add_argument("--set-band", nargs=2, type=float, metavar=("LOW", "HIGH"), help="Update charge band (e.g. --set-band 45 55)")
     parser.add_argument("--minutes", type=int, default=None, help="Optional expiry in minutes for --force-on/--force-off")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
+    if args.set_band:
+        return set_charge_band(args.config, args.set_band[0], args.set_band[1])
     if args.force_on:
         save_override("force_on", args.minutes)
         print(f"Manual override set: force_on (minutes={args.minutes or 'indefinite'})")
@@ -449,7 +491,7 @@ def main() -> int:
         return 0
     if args.auto:
         save_override("auto")
-        print("Manual override cleared: back to auto 40%-70% mode")
+        print("Manual override cleared: back to auto charge band")
         return 0
     if args.status:
         return show_status(args.config)
@@ -460,7 +502,7 @@ def main() -> int:
     cfg = load_config(args.config)
     if args.watchdog:
         return run_watchdog(cfg, once=args.once, dry_run=args.dry_run)
-    return run_controller(cfg, once=args.once, dry_run=args.dry_run)
+    return run_controller(args.config, cfg, once=args.once, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

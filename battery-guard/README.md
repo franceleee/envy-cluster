@@ -5,8 +5,8 @@ Lightweight local-LAN background controller for **GHome WP6** (Tuya / Smart Life
 ## Features
 - **Local LAN control (`tinytuya`)**: No cloud dependency during normal operation once the one-time local key is extracted.
 - **Real WMI battery telemetry**: Uses `root/wmi` (`BatteryStatus` + `BatteryFullChargedCapacity` + `BatteryStaticData`) for true `RemainingCapacity / FullChargedCapacity` mWh ratio and pack voltage, with `Win32_Battery` fallback.
-- **40%–70% hysteresis**: Plug turns **OFF** at `>= 70%`, **ON** at `<= 40%`, with anti-flapping cooldown.
-- **Workload-aware override**: Keeps the plug **ON** when sustained CPU load stays `>= 55%` for 60s (with 180s cooldown) so heavy builds/renders don't throttle on battery or burn cycles.
+- **45%–55% hysteresis (configurable live)**: Plug turns **OFF** at `>= 55%`, **ON** at `<= 45%`, with anti-flapping cooldown and automatic config hot-reload.
+- **Workload-aware override**: Keeps the plug **ON** when sustained CPU load stays `>= 55%` for `10s` (with `180s` cooldown) so heavy builds/renders run on wall power at 100% performance regardless of battery %.
 - **Dual-layer failsafe**:
   1. Arms the WP6 hardware countdown timer (DP `11` on `WP6-A-AR`, default 30 min) whenever the plug is OFF and refreshes it periodically so a frozen laptop auto-reverts to AC power.
   2. Sibling-laptop `--watchdog` mode monitors the target laptop over SSH and forces its WP6 **ON** if it goes unreachable or drops below 25%.
@@ -24,9 +24,10 @@ Lightweight local-LAN background controller for **GHome WP6** (Tuya / Smart Life
    ```
    (On the sibling laptop, run `.\install-task.ps1 -Watchdog` to enable the LAN failsafe watchdog.)
 
-## Manual Overrides
+## Manual Overrides & Live Settings
 ```powershell
-.\status.ps1                      # live battery, CPU, and WP6 state
+.\status.ps1                           # live battery, CPU, band, and WP6 state
+.\status.ps1 -Low 45 -High 55          # change charge band live (hot-reloads automatically)
 .\status.ps1 -Action on -Minutes 120   # force AC ON for 2 hours (e.g. before travel)
-.\status.ps1 -Action auto              # return to 40%-70% auto mode
+.\status.ps1 -Action auto              # return to auto mode
 ```

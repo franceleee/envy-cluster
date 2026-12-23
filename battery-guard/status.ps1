@@ -5,12 +5,22 @@
 param(
     [ValidateSet("status", "on", "off", "auto")]
     [string]$Action = "status",
-    [int]$Minutes = 0
+    [int]$Minutes = 0,
+    [double]$Low = -1,
+    [double]$High = -1
 )
 
 $Root = $PSScriptRoot
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
 $Script = Join-Path $Root "battery_guard.py"
+
+if ($Low -ge 0 -or $High -ge 0) {
+    if ($Low -lt 0 -or $High -lt 0) {
+        throw "Provide both -Low and -High (for example: .\status.ps1 -Low 45 -High 55)"
+    }
+    & $Py $Script --set-band $Low $High
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 switch ($Action) {
     "on" {

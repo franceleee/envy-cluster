@@ -12,18 +12,18 @@
     "hardware_countdown_seconds": 1800
   },
   "thresholds": {
-    "low_pct": 40.0,
-    "high_pct": 70.0,
+    "low_pct": 45.0,
+    "high_pct": 55.0,
     "emergency_floor_pct": 25.0,
     "min_switch_interval_seconds": 120
   },
   "workload": {
     "cpu_override_pct": 55.0,
-    "cpu_sustain_seconds": 60,
+    "cpu_sustain_seconds": 10,
     "cpu_cooldown_seconds": 180
   },
   "polling": {
-    "interval_seconds": 30,
+    "interval_seconds": 10,
     "countdown_refresh_seconds": 600
   },
   "watchdog": {
