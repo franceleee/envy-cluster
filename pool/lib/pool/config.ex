@@ -21,11 +21,20 @@ defmodule Pool.Config do
          %{
            name: n["alias"],
            hostname: if(n["hostname"] in [nil, "TBD"], do: String.capitalize(n["alias"]), else: n["hostname"]),
+           known: n["hostname"] not in [nil, "TBD"],
            cpu: n["cpu"],
+           ip: if(n["ip"] in [nil, "TBD"], do: nil, else: n["ip"]),
+           ssh: p["ssh"] || n["alias"],
+           home: p["home"],
+           # How much graphics memory it has of its own. Only used to compare PCs.
+           gpu_gb: p["gpu_gb"] || 0,
+           # When it makes no difference, the PC that uses less electricity gets the work.
+           thirst: if(p["laptop"], do: 0, else: 1),
            port: p["port"],
            gpu_slots: p["gpu_slots"] || 0,
            tools: p["tools"] || %{},
            env: p["env"] || %{},
+           web_port: p["web_port"],
            online: n["status"] == "online"
          }}
       end
@@ -34,8 +43,7 @@ defmodule Pool.Config do
 
     %{
       me: me,
-      main: json["pool"]["main"],
-      web_port: json["pool"]["web_port"],
+      web_port: nodes[me].web_port || json["pool"]["web_port"],
       tools: Map.merge(json["pool"]["tools"], nodes[me].tools),
       env: nodes[me].env,
       nodes: nodes,
@@ -44,7 +52,6 @@ defmodule Pool.Config do
   end
 
   def me, do: get().me
-  def main?, do: get().me == get().main
   def home(parts), do: Path.join([get().home | List.wrap(parts)])
   def data(parts), do: home(["data" | List.wrap(parts)])
   def helper, do: home("pool-helper.exe")
@@ -54,6 +61,12 @@ defmodule Pool.Config do
 
   @doc "The programs this PC has, by the names the task files use."
   def tools do
-    for {name, pattern} <- get().tools, [path | _] <- [Path.wildcard(pattern)], into: %{}, do: {name, path}
+    # A PC without a drive E: has the same folders on the drive of the pool.
+    <<drive::binary-size(1), _::binary>> = get().home
+
+    for {name, <<_, rest::binary>> = pattern} <- get().tools,
+        [path | _] <- [Path.wildcard(pattern) ++ Path.wildcard(drive <> rest)],
+        into: %{},
+        do: {name, path}
   end
 end

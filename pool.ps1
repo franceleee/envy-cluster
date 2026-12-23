@@ -1,40 +1,64 @@
-# Hands work to the Envy Pool, which picks the PC for each piece. Starts the pool if it is not running.
-#   .\pool.ps1 shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460
-#   .\pool.ps1 check -SourceDir E:\dev\ai_clones\Phloem    compiles Phloem, then runs all its Rust tests and Godot checks
-#   .\pool.ps1 build -SourceDir E:\dev\ai_clones\Phloem    compiles Phloem and puts the library in that folder
-#     (inside a Phloem folder, -SourceDir is not needed)
-#   .\pool.ps1                 who is there and what is running
-#   .\pool.ps1 open            the dashboard
-#   .\pool.ps1 cancel 12       stops batch 12
-#   .\pool.ps1 off worker      no new jobs for that PC, "on worker" undoes it
-#   .\pool.ps1 stop            ends the pool on all PCs, running tasks start over next time
+# Hands work to the Envy Pool, which picks the PC for each piece. Works on every PC of the pool, starts it if it is not running.
+#   pool run "cargo test"                       any command, in a copy of the folder you are in. Prints what it said, files it made come back
+#   pool run "python render.py {item}" -Items a,b,c     one piece per item, spread over the PCs
+#     -Cores 4 -RamMB 1500 -Gpu                 what one piece needs
+#     -Out target\release\app.exe               also bring back this, from a folder that is normally left out (target, node_modules, ...)
+#   pool check                                  compiles Phloem, then runs all its Rust tests and Godot checks
+#   pool build                                  compiles Phloem and puts the library in that folder
+#   pool shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460
+#     (for a folder you are not in: -SourceDir E:\dev\ai_clones\Phloem)
+#   pool                 who is there and what is running
+#   pool open            the dashboard
+#   pool cancel main-12  stops a batch
+#   pool off worker      no new jobs for that PC, "on worker" undoes it
+#   pool stop            ends the pool on this PC until the next sign-in or "pool start". The others go on. "stop all" ends all
+#   pool invite desktop  makes the invitation a new PC needs to join
 
 param(
-    [Parameter(Position = 0)][ValidateSet("status", "shots", "check", "build", "open", "cancel", "on", "off", "start", "stop")][string]$Command = "status",
+    [Parameter(Position = 0)][ValidateSet("status", "run", "shots", "check", "build", "open", "cancel", "on", "off", "start", "stop", "invite")][string]$Command = "status",
     [Parameter(Position = 1)][string]$Target,
     [string]$Name,
     [int]$Cell = 480,
     [int]$Columns = 4,
     [string[]]$Jobs,
+    [string[]]$Items,
+    [string[]]$Out,
+    [int]$Cores,
+    [int]$RamMB,
+    [switch]$Gpu,
     [string]$SourceDir,
     [switch]$NoWait
 )
 
+# Works in Windows PowerShell 5.1 too: not every PC has a newer one.
 $ErrorActionPreference = "Stop"
-$root = "E:\dev\envy-pool"
-$url  = "http://127.0.0.1:4747"
-if (-not (Test-Path "$root\data\token")) { throw "Envy Pool is not installed. Run .\pool\install.ps1 first." }
+$root = @($PSScriptRoot, "E:\dev\envy-pool", "E:\dev\worker\envy-pool", "C:\dev\envy-pool") | Where-Object { Test-Path "$_\data\token" } | Select-Object -First 1
+if (-not $root) { throw "Envy Pool is not installed on this PC." }
+$url = "http://127.0.0.1:4747"
+# Started with -File, a list arrives as one text.
+$Jobs, $Items, $Out = foreach ($list in $Jobs, $Items, $Out) { , @($list | Where-Object { $_ } | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 
 function Invoke-Pool([string]$Method, [string]$Path, $Body) {
-    $ask = @{ Method = $Method; Uri = "$url/api/$Path"; TimeoutSec = 60; NoProxy = $true; SkipHttpErrorCheck = $true; StatusCodeVariable = "code"
-        Headers = @{ "x-pool-token" = [IO.File]::ReadAllText("$root\data\token") } }
-    if ($null -ne $Body) { $ask.Body = ConvertTo-Json $Body -Depth 6; $ask.ContentType = "application/json" }
-    $answer = Invoke-RestMethod @ask
-    if ($code -ge 400) { throw "Envy Pool: $($answer.error)" }
-    $answer
+    $web = New-Object Net.WebClient
+    $web.Proxy = $null; $web.Encoding = [Text.Encoding]::UTF8
+    $web.Headers["x-pool-token"] = [IO.File]::ReadAllText("$root\data\token")
+    try {
+        if ($Method -eq "GET") { return $web.DownloadString("$url/api/$Path") | ConvertFrom-Json }
+        $web.Headers["content-type"] = "application/json"
+        $web.UploadString("$url/api/$Path", $Method, (ConvertTo-Json $Body -Depth 6)) | ConvertFrom-Json
+    } catch {
+        $answer = $_.Exception.GetBaseException().Response
+        if (-not $answer) { $answer = $_.Exception.InnerException.Response }
+        if (-not $answer) { throw }
+        $text = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd()
+        throw "Envy Pool: $(try { ($text | ConvertFrom-Json).error } catch { $text })"
+    }
 }
 
-function Test-Pool { try { Invoke-Pool GET state | Out-Null; $true } catch [System.Net.Http.HttpRequestException] { $false } }
+function Test-Pool {
+    $socket = New-Object Net.Sockets.TcpClient
+    try { $socket.Connect("127.0.0.1", 4747); $true } catch { $false } finally { $socket.Dispose() }
+}
 
 # The folder of the game: given, or the one we are in, or its v2-growth-rebuild.
 function Find-Phloem([string]$From) {
@@ -45,10 +69,11 @@ function Find-Phloem([string]$From) {
 }
 
 # Waits for batches to end, and returns them.
-function Wait-Batch([int[]]$Ids, [string]$Title) {
+function Wait-Batch([string[]]$Ids, [string]$Title) {
     do {
         Start-Sleep -Milliseconds 500
-        $b = @((Invoke-Pool GET state).batches | Where-Object id -in $Ids)
+        $b = @((Invoke-Pool GET state).batches | Where-Object { $_.id -in $Ids })
+        if (-not $b) { throw "The pool does not know $Ids any more" }
         $done = ($b | Measure-Object done -Sum).Sum; $count = ($b | Measure-Object count -Sum).Sum
         Write-Progress "Envy Pool: $Title" -Status "$done of $count" -PercentComplete (100 * $done / $count)
     } while ($b.status | Where-Object { $_ -in "working", "finishing" })
@@ -58,14 +83,22 @@ function Wait-Batch([int[]]$Ids, [string]$Title) {
 
 function Get-Who($Batches) { ($Batches.tasks | Where-Object status -eq "done" | Group-Object node | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ", " }
 
-$project = Find-Phloem ($SourceDir ? $SourceDir : (Get-Location).ProviderPath)
-if (-not $project -and $Command -eq "shots" -and -not $SourceDir) { $project = "E:\dev\ai_clones\Phloem-v2-rebuild" }
+$project = Find-Phloem $(if ($SourceDir) { $SourceDir } else { (Get-Location).ProviderPath })
+if (-not $project -and $Command -eq "shots" -and -not $SourceDir -and (Test-Path "E:\dev\ai_clones\Phloem-v2-rebuild")) { $project = "E:\dev\ai_clones\Phloem-v2-rebuild" }
 if (-not $project -and $Command -in "shots", "check", "build") { throw "Which Phloem? Go to its folder, or give it with -SourceDir" }
 
 if ($Command -eq "stop") {
-    if (Test-Pool) { Invoke-Pool POST stop @{} | Out-Null; "The pool is stopped." } else { "The pool was not running." }
+    if (Test-Pool) { Invoke-Pool POST stop @{ all = $Target -eq "all" } | Out-Null; "The pool is stopped on $(if ($Target -eq 'all') { 'all PCs' } else { 'this PC' })." } else { "The pool was not running." }
     return
 }
+
+if ($Command -eq "invite") {
+    & "$root\install.ps1" -Invite $Target
+    return
+}
+
+# Looking must not undo a stop.
+if ($Command -eq "status" -and -not (Test-Pool)) { "The pool is not running on this PC. Start it with: pool start"; return }
 
 if (-not (Test-Pool)) {
     Start-ScheduledTask "Envy Pool"
@@ -77,6 +110,29 @@ if (-not (Test-Pool)) {
 }
 
 switch ($Command) {
+    "run" {
+        if (-not $Target) { throw 'Give the command in quotes, such as pool run "cargo test"' }
+        $dir = if ($SourceDir) { (Resolve-Path $SourceDir).ProviderPath } else { (Get-Location).ProviderPath }
+        $needs = @{ gpu = [bool]$Gpu }
+        # One command may use many threads by itself. Many pieces are better off side by side.
+        if ($Cores) { $needs.cores = $Cores } elseif ($Items) { $needs.cores = 2 }; if ($RamMB) { $needs.ram_mb = $RamMB }
+        if (-not $Name) { $Name = (($Target -replace '[^\w.-]+', '-').Trim("-_.") + "-").Substring(0, [Math]::Min(40, ($Target -replace '[^\w.-]+', '-').Trim("-_.").Length)); if (-not $Name) { $Name = "run" } }
+        $pieces = if ($Items) { $Items } else { @($Target) }
+        $id = (Invoke-Pool POST batches @{ type = "run"; name = $Name; project = $dir; items = @($pieces); params = @{ command = $Target }; needs = $needs; out = @($Out | ForEach-Object { $_ -replace '\\', '/' }) }).id
+        if ($NoWait) { "Batch $id is handed in."; return }
+        $b = Wait-Batch $id $Name
+        foreach ($x in $b.tasks) {
+            if ($Items) { "--- $($x.item): $($x.status)$(if ($x.node) { " on $($x.node)" })" }
+            # What a piece printed on another PC arrives a moment after its failure.
+            for ($i = 0; $x.log -and -not (Test-Path "$($x.log)\output.txt") -and $i -lt 40; $i++) { Start-Sleep -Milliseconds 250 }
+            if ($x.log -and (Test-Path "$($x.log)\output.txt")) { [IO.File]::ReadAllText("$($x.log)\output.txt").TrimEnd() } elseif ($x.error) { $x.error }
+        }
+        Write-Host "[Envy Pool: $($b.status) in $($b.ended - $b.made) seconds ($(Get-Who $b))$(if ($b.result) { ", files are in $($b.result)" })]"
+        if ($b.status -ne "done") {
+            $code = if ("$($b.tasks.error)" -match 'exit code (\d+)') { [int]$Matches[1] } else { 1 }
+            exit $code
+        }
+    }
     "start"  { "The pool is running: $url" }
     "open"   { Start-Process $url }
     "cancel" { Invoke-Pool POST "batches/$Target/cancel" @{} | Out-Null; "Batch $Target is cancelled." }
@@ -100,16 +156,16 @@ switch ($Command) {
         "Done in $($b.ended - $b.made) seconds ($(Get-Who $b)): $($b.result)"
     }
     "build" {
-        $id = (Invoke-Pool POST batches @{ type = "phloem-build"; name = ($Name ? $Name : "build"); project = $project; items = @("Phloem library") }).id
+        $id = (Invoke-Pool POST batches @{ type = "phloem-build"; name = $(if ($Name) { $Name } else { "build" }); project = $project; items = @("Phloem library") }).id
         if ($NoWait) { "Batch $id is handed in."; return }
         $b = Wait-Batch $id "build"
-        if ($b.status -ne "done") { throw "The build $($b.status). $($b.tasks[0].error ?? $b.error)" }
+        if ($b.status -ne "done") { throw "The build $($b.status). $(if ($b.tasks[0].error) { $b.tasks[0].error } else { $b.error })" }
         "Built in $($b.ended - $b.made) seconds on $($b.tasks[0].node): $($b.result)"
     }
     "check" {
         # As many shares as keep both PCs busy to the end, without starting the test programs too often.
         $shares = 24
-        $title = $Name ? $Name : "check"
+        $title = if ($Name) { $Name } else { "check" }
         $godot = @((Get-ChildItem "$project\godot_demo\tests\verify_*.gd").BaseName)
         if (-not $godot) { throw "There are no Godot checks in $project\godot_demo\tests" }
         $slow = if (Test-Path "$root\data\phloem-slow-tests.txt") { [IO.File]::ReadAllText("$root\data\phloem-slow-tests.txt") } else { "none" }
@@ -122,7 +178,7 @@ switch ($Command) {
         $b = Wait-Batch $ids $title
         foreach ($x in $b | Sort-Object id) {
             $what = if ($x.name -like "*-godot") { "Godot checks" } else { "Rust tests" }
-            "$($what): $($x.status -eq 'done' ? 'passed' : $x.status)"
+            "$($what): $(if ($x.status -eq 'done') { 'passed' } else { $x.status })"
             foreach ($e in @($x.tasks | Where-Object status -eq "failed" | Group-Object error)) {
                 "  $(($e.Group | Select-Object -First 3 | ForEach-Object { $_.item }) -join ', '): $($e.Name)"
                 if ($e.Group[0].log) { "    log: $($e.Group[0].log)" }

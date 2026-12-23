@@ -304,10 +304,10 @@ static class PoolHelper
             int state;
             bool full = SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4;
             Say(string.Format(CultureInfo.InvariantCulture,
-                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10}",
+                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10} own_ram={11}",
                 cpu, cpu - mine, gpuAll, Math.Max(0, gpuAll - gpuOwn), mem.AvailPhys >> 20, mem.TotalPhys >> 20,
                 unchecked((uint)Environment.TickCount - last.Time) / 1000, full ? 1 : 0, power.Ac == 0 ? 0 : 1,
-                power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount));
+                power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount, Memory(pool)));
         }
     }
 
@@ -334,6 +334,14 @@ static class PoolHelper
     }
 
     // Everything that was started by a pool-helper: the jobs, not the pool service itself. And what does not count as use.
+    // In MB.
+    static long Memory(HashSet<int> ids)
+    {
+        long sum = 0;
+        foreach (int id in ids) try { using (var p = Process.GetProcessById(id)) sum += p.PrivateMemorySize64; } catch { }
+        return sum >> 20;
+    }
+
     static HashSet<int> PoolProcesses()
     {
         var parents = new Dictionary<int, int>();

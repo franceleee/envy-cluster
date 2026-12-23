@@ -19,7 +19,10 @@ defmodule Pool.DashboardTest do
     }
 
     batch = %{
-      id: 1,
+      id: "main-1",
+      home: "main",
+      owed: false,
+      finisher: "main",
       name: "one",
       status: :done,
       made: 1,
@@ -37,14 +40,14 @@ defmodule Pool.DashboardTest do
     states = [{:queued, nil}, {:running, :files}, {:running, :running}, {:failed, nil}, {:cancelled, nil}]
     tasks = [task, %{task | paused: true, status: :running} | for({s, g} <- states, do: %{task | status: s, stage: g, drops: 1})]
     batches = for s <- [:done, :working, :finishing, :failed, :cancelled], do: %{batch | status: s, tasks: tasks}
-    view = %{nodes: modes ++ [away, %{away | online: false}], batches: batches, events: [%{at: 1, text: "hello"}]}
+    view = %{lead: "main", nodes: modes ++ [away, %{away | online: false}], batches: batches, events: [%{at: 1, text: "hello"}]}
 
-    html = %{view: view, open: MapSet.new([1]), sure: 1} |> draw()
+    html = %{view: view, open: MapSet.new(["main-1"]), sure: "main-1"} |> draw()
     assert html =~ "HP-ENVY"
     assert html =~ "Not in the pool yet"
     assert html =~ "handed out again 1x"
     refute html =~ "<b>x@1</b>"
-    assert draw(%{view: %{nodes: [], batches: [], events: []}, open: MapSet.new(), sure: nil}) =~ "Nothing yet"
+    assert draw(%{view: %{lead: nil, nodes: [], batches: [], events: []}, open: MapSet.new(), sure: nil}) =~ "Nothing yet"
   end
 
   defp draw(assigns),

@@ -1,0 +1,13 @@
+{
+  "name": "run",
+  "about": "Any command, in a copy of the folder. Files it makes or changes come back. An item takes the place of {item} in the command.",
+  "params": { "command": null },
+  "files": ["**"],
+  "prune": [".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".godot", ".gradle", "_build", "deps"],
+  "own": true,
+  "tries": 1,
+  "run": ["{tool:powershell}", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/run.ps1"],
+  "env": { "POOL_COMMAND": "{command}", "POOL_ITEM": "{item}", "POOL_TOOLS": "{tools}", "CARGO_BUILD_JOBS": "{threads}" },
+  "needs": { "cores": 4, "ram_mb": 1500 },
+  "timeout_s": 7200
+}

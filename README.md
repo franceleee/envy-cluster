@@ -23,30 +23,41 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\worker-run.ps1 "<command>"` — Run any PowerShell command on `HP-ENVY-4700U`.
 - `.\worker-sync.ps1` — Fast-sync `Phloem-v2-rebuild` to the worker (skips `target\` and `.godot\`).
 - `.\worker-check.ps1` — Sync code, run Rust build + tests + Godot headless `verify_demo.gd` on the worker, and pull `worker_demo.png` back.
-- `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously. `pool.ps1 shots` does this better.
+- `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously. `pool shots` does this better.
 
 ## Envy Pool (`pool`)
-Hand in work, and the pool picks the laptop for each piece. Open **Envy Pool** from the desktop of `HP-ENVY` to see who does what, or use the command line:
+Every PC runs the same pool, and none is in charge. Hand in work on any of them, and each piece goes to a PC that has room for it now. It starts by itself at sign-in, without a window. Open **Envy Pool** from the desktop to see who does what, and **Usage** there for the history.
 
-- `.\pool.ps1 shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, split over the PCs and put together in `scratch\all23.png`.
-- `.\pool.ps1 check -SourceDir E:\dev\ai_clones\Phloem`: compiles Phloem on both PCs, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder.
-- `.\pool.ps1 build -SourceDir E:\dev\ai_clones\Phloem`: compiles Phloem on the PC with the most room and puts `phloem_gdext.dll` in that folder's `target\debug`. Inside a Phloem folder, `-SourceDir` is not needed.
-- `.\pool.ps1`: who is there and what is running.
-- `.\pool.ps1 off worker` / `on worker`: stop or resume giving a PC jobs.
-- `.\pool.ps1 cancel 12`, `.\pool.ps1 stop`
+In the folder of any project:
+- `pool run "cargo test"`: any command, on the PC with the most room. Shows its output and ends with its exit code.
+- `pool run "python render.py {item}" -Items a,b,c`: one piece per item, spread over the PCs. `-Cores`, `-RamMB` and `-Gpu` say what one piece needs.
+- `pool`: who is there and what is running. `pool cancel main-12`, `pool off worker`, `pool on worker`.
+- `pool stop`: ends it on this PC until the next sign-in or `pool start`. The others go on. `pool stop all` ends all of them.
 
-**What it may use of a PC** (the rules are in `pool/lib/pool/policy.ex`):
+For Phloem:
+- `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder.
+- `pool build`: compiles it and puts `phloem_gdext.dll` in that folder's `target\debug`.
+- `pool shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, put together in `scratch\all23.png`.
 
-| The PC is | The pool takes |
+**A command runs in a copy** of the folder, without `.git`, `target`, `node_modules`, `.venv` and the like. What it leaves in those stays for the next time, so compiling takes long only once per PC. Files it makes or changes come back, but never over a file you changed meanwhile: that one gets `.from-pool` behind its name. `-Out target\release\app.exe` also brings back a file from a folder that is left out. A PC without the program is skipped. Whole drives, the user folder, pictures, videos and music are refused.
+
+**What it may use of a PC** follows what is really free, every 2 seconds (`pool/lib/pool/policy.ex`):
+
+| | What stays for you |
 |---|---|
-| untouched for 2 minutes | all threads but one |
-| in use | half the threads, below normal priority |
-| running something full screen, or in heavy use for 6 seconds | nothing, running jobs are paused |
-| on battery | nothing, running jobs are paused |
+| Processor | what other programs use, plus 1 thread, or a quarter of them when you touched the PC in the last 2 minutes, or a third with a full screen app |
+| Graphics | fewer jobs the more others use it, none from about half |
+| Memory | 1.5 GB, or 2.5 GB with a full screen app |
+| On battery | everything, jobs wait |
 
-1.5 GB of memory always stays free. The pool's own load does not count as use. A job that stays paused for a minute starts again on another PC, if one has room.
+Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room. When two PCs would finish a piece about as fast, a laptop goes before a desktop, because it needs less electricity.
 
-**When something breaks:** the tasks of a PC that drops out go back in the queue: at once if its program crashes or the connection closes, after about 15 seconds if it goes silent, as in sleep. If the service on `HP-ENVY` stops, the queue is still on disk, and it goes on after a restart. A task that fails is tried once more, on the other PC if possible. `check` says so when a test passed only on the second try. It also names the folder with the full output of what failed.
+**When a PC disappears:** every PC has the list of work, the files and the results. One of them, the lead, hands out the work. If it disappears, or its owner needs all of it for 30 seconds, the most capable PC that is available goes on.
+- Pieces on the other PCs just keep running. What ran on the lost one starts again, divided over the ones that are left.
+- If the PC where work was handed in is away at the end, another puts the results together and hands them over when it is back.
+- PCs that lost sight of each other both go on, and make one list of it when they meet again.
+- A pool that crashed is started again by another PC, unless you stopped it.
+- A task of Phloem that fails is tried once more, on another PC if possible, and `check` says so when only the second try passed. A command of `pool run` is not repeated.
 
 **Is it faster?** Measured on 2026-12-23, against `tools\shots.ps1` on `HP-ENVY` alone:
 
@@ -63,16 +74,16 @@ All Phloem checks after a small change in its code (97 Rust tests, 4 Godot check
 
 The first check on a PC, or one after a long time, compiles everything and takes minutes longer. The slowest test alone takes about a minute, so more PCs will not make it much faster.
 
-So it pays for large batches. A task has to take much longer than starting its program, which is why a task here makes 20 shots.
+So it pays for large batches. A task has to take much longer than starting its program, which is why a task here makes 20 shots. These were measured before the PCs became equal; what a job does has not changed since.
 
-**A new kind of task** is a file in `pool/tasks`, see `godot-shots.json`:
+**A ready-made kind of task** is only needed for work that has to be prepared or put together in a special way. It is a file in `pool/tasks`, see `godot-shots.json`:
 - `files`: what to copy from the project. Tasks work on a copy from the moment the batch was handed in, so you can go on editing. Only files a PC does not have yet are sent.
 - `run`: the program and its arguments. `{files}` is that copy, `{out}` the folder whose contents are sent back, `{items}` or `{item}` what to do, `{tool:godot}` a program from `cluster.json`, other names come from `params`.
 - `needs`: `cores` (threads), `ram_mb` and `gpu`. `per_task`: items per task. `timeout_s`: time paused does not count.
 - `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway.
 - `prepare`: a command that runs once per PC before the first task, such as compiling, see `phloem-tests.json`. It gets the folder `{cache}`, which stays for the next batch. Batches with other files wait until the ones using it are done. If it fails, the batch fails without trying it again for every task.
 - `env`: variables for the programs. What only one PC needs, such as where its Rust is, goes under `tools` and `env` of that PC in `cluster.json`.
-- `finish` and `result`: the command that puts everything together on `HP-ENVY`, and where the result goes.
+- `finish` and `result`: the command that puts everything together on the PC where it was handed in, and where the result goes.
 
 Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1` to install it, and add a command to `pool.ps1`.
 
@@ -83,14 +94,19 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 - `HP-ENVY` compiles with the GNU version of Rust and the worker with Microsoft's, so a test that depends on one of them shows up. A build can come from either, the game loads both.
 
 **How it works**
-- `pool/lib` is one Elixir program on both PCs. `HP-ENVY` also has the queue, the dashboard and the connections (`link.ex`).
-- The PCs talk through an SSH tunnel with the existing key. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
+- `pool/lib` is one Elixir program, the same on every PC. `queue.ex` is the list of work and who hands it out, `merge.ex` makes one list of two, `host.ex` guards the own PC, `link.ex` connects each pair.
+- The PCs talk through SSH tunnels with the existing keys, one per pair, from whichever side works. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
 - `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. If the pool dies, Windows ends the jobs with it.
-- `.\pool\install.ps1` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Uninstall` removes it. Elixir is only on the worker, in `E:\dev\toolchains`; the build brings its own Erlang.
-- Nothing starts with Windows. Starting the pool on `HP-ENVY` starts it on the worker, through a scheduled task without a schedule. Someone must be signed in there. The worker's part ends by itself 5 minutes after `HP-ENVY` is gone.
+- `usage.ex` keeps the history: per minute how much the pool and everything else used, and every job. Each PC writes about itself in `data\usage` and copies what the others wrote, so every PC has all of it, for 400 days.
 - Logs are in `logs\pool.log`. In SSH Usage the tunnel is listed as "Envy Pool link" under automatic check-ins. The pool's work itself is not counted there.
+- `.\pool\install.ps1` on `HP-ENVY` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Release` also makes the download for other PCs. `-Uninstall` removes it. All PCs need the same version to work together.
 
-**Adding the desktop:** give it SSH as `ssh desktop`, fill in its `cluster.json` entry with `"status": "online"`, and extend `install.ps1`, which only knows the two laptops now.
+**Adding a PC, such as the desktop**
+1. On `HP-ENVY`, type `pool invite desktop`. This makes a key that opens nothing but the pool on both laptops, and puts `Envy Pool invitation.json` on the desktop.
+2. On the new PC, download `Envy-Pool-Setup.zip` from the [releases](https://github.com/franceleee/envy-cluster/releases) and unpack it.
+3. Bring the invitation on a USB stick, put it next to the installer, and start **Install Envy Pool.cmd**. It installs, starts and joins by itself, and deletes the invitation there. Delete the other copies too: it is a key.
+
+No admin rights, SSH server or open port are needed on the new PC. For Phloem's work it needs Rust, installed as usual, and the folder `dev\toolchains\godot` of a laptop; the installer says what is missing. A later version installs over it without an invitation.
 
 ## Is it being used? (`ssh-usage`)
 Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup was used today, shows real work per day, and lists every connection. A new connection from `HP-ENVY` shows up within seconds and is confirmed from the worker's log about 20 seconds later.

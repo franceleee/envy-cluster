@@ -2,8 +2,8 @@ defmodule Pool.Epmd do
   @moduledoc """
   Tells Erlang where the other PCs are: always 127.0.0.1, at the port cluster.json gives them.
 
-  On the PC itself the pool listens at that port. On the coordinator the SSH tunnel (Pool.Link) listens there
-  and carries it over. So the traffic is encrypted, and only who has the SSH key can reach it.
+  On the PC itself the pool listens at that port. The ports of the others are the near ends of SSH tunnels (Pool.Link)
+  that carry it over. So the traffic is encrypted, and only who has the SSH key can reach it.
   """
 
   def start_link, do: :ignore

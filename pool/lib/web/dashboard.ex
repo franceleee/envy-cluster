@@ -52,16 +52,15 @@ defmodule Pool.Web.Dashboard do
     {:noreply, assign(socket, view: Pool.Queue.view())}
   end
 
-  def handle_event("ask", %{"id" => id}, socket), do: {:noreply, assign(socket, sure: String.to_integer(id))}
+  def handle_event("ask", %{"id" => id}, socket), do: {:noreply, assign(socket, sure: id)}
   def handle_event("keep", _, socket), do: {:noreply, assign(socket, sure: nil)}
 
   def handle_event("cancel", %{"id" => id}, socket) do
-    Pool.Queue.cancel(String.to_integer(id))
+    Pool.Queue.cancel(id)
     {:noreply, assign(socket, view: Pool.Queue.view(), sure: nil)}
   end
 
   def handle_event("open", %{"id" => id}, socket) do
-    id = String.to_integer(id)
     open = socket.assigns.open
     {:noreply, assign(socket, open: if(id in open, do: MapSet.delete(open, id), else: MapSet.put(open, id)))}
   end
@@ -70,9 +69,12 @@ defmodule Pool.Web.Dashboard do
   def render(assigns) do
     ~H"""
     <main>
-      <header>
-        <h1>Envy Pool</h1>
-        <p>{summary(@view)}</p>
+      <header class="top">
+        <div class="grow">
+          <h1>Envy Pool</h1>
+          <p>{summary(@view)}</p>
+        </div>
+        <.link navigate="/usage">Usage</.link>
       </header>
       <p class="offline" role="status">The pool service does not answer. Open Envy Pool from the desktop to start it.</p>
 
@@ -80,7 +82,7 @@ defmodule Pool.Web.Dashboard do
         <article :for={n <- @view.nodes} class={["node", n.mode == :away && "away"]}>
           <div class="top">
             <h2><i class={"key k-" <> n.name} aria-hidden="true"></i>{n.hostname}</h2>
-            <button :if={n.online} phx-click="take" phx-value-node={n.name} phx-value-on={to_string(!n.on)}>
+            <button :if={n.online or n.report} phx-click="take" phx-value-node={n.name} phx-value-on={to_string(!n.on)}>
               {if n.on, do: "Stop giving jobs", else: "Give jobs again"}
             </button>
           </div>
@@ -98,7 +100,7 @@ defmodule Pool.Web.Dashboard do
       <section aria-label="Batches">
         <h2>Batches</h2>
         <p :if={@view.batches == []} class="empty">
-          Nothing yet. Hand in work with <code>.\pool.ps1 shots</code> in the envy-cluster folder.
+          Nothing yet. Hand in work with <code>pool run</code> in the folder of a project.
         </p>
         <article :for={b <- @view.batches} class="batch">
           <div class="top">
@@ -119,7 +121,7 @@ defmodule Pool.Web.Dashboard do
           </div>
           <p class="small">
             <span :for={{name, count} <- by_node(b)} class="legend"><i class={"key k-" <> name}></i>{host(@view, name)} {count}</span>
-            <span :if={b.result && b.status == :done}>Saved to {b.result}</span>
+            <span :if={b.result && b.status == :done}>{if b.owed, do: "Waits on #{host(@view, b.finisher)} until #{host(@view, b.home)} is back:", else: "Saved to"} {b.result}</span>
           </p>
           <p :if={b.error} class="error">{b.error}</p>
           <table :if={b.id in @open}>
@@ -167,17 +169,20 @@ defmodule Pool.Web.Dashboard do
     tasks = for b <- v.batches, t <- b.tasks, do: t.status
     running = Enum.count(tasks, &(&1 == :running))
     queued = Enum.count(tasks, &(&1 == :queued))
-    "#{count(length(here), "PC")} connected, #{count(running, "task")} running, #{queued} waiting"
+    "#{count(length(here), "PC")} connected, #{count(running, "task")} running, #{queued} waiting. #{who(v)}"
   end
+
+  defp who(%{lead: nil}), do: "Looking who hands out the work"
+  defp who(v), do: "#{host(v, v.lead)} hands out the work"
 
   defp count(1, what), do: "1 #{what}"
   defp count(n, what), do: "#{n} #{what}s"
 
-  defp state(%{online: false}), do: "Not in the pool yet"
+  defp state(%{online: false, mode: :away}), do: "Not in the pool yet"
   defp state(%{mode: :away}), do: "Not connected"
   defp state(%{on: false, jobs: 0}), do: "Gets no jobs, because you turned it off"
   defp state(%{on: false} = n), do: "Finishing #{count(n.jobs, "job")}, then off"
-  defp state(%{mode: :busy} = n), do: "In heavy use or full screen" <> waits(n)
+  defp state(%{mode: :busy} = n), do: "In heavy use" <> waits(n)
   defp state(%{mode: :battery} = n), do: "On battery" <> waits(n)
   defp state(%{mode: :light} = n), do: "In use, the pool may take #{n.cores_may} of #{n.report.cores} threads" <> jobs(n)
   defp state(%{mode: :free} = n), do: "Free, the pool may take #{n.cores_may} of #{n.report.cores} threads" <> jobs(n)

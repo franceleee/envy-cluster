@@ -2,7 +2,8 @@ defmodule Pool.Job do
   @moduledoc """
   One try of one task, on the PC it was given to: get the files, run the program, send the results back.
   Some types first prepare the files, such as compiling them. The first job of a batch does that, once per PC, the others wait.
-  It belongs to the coordinator's queue. If that goes away, the job stops: the task will be handed out again.
+  It tells the queue of its own PC how it goes, and that passes it on. So it does not matter which PC hands out the work,
+  or whether that one disappears meanwhile.
   """
   use GenServer, restart: :temporary
 
@@ -11,23 +12,48 @@ defmodule Pool.Job do
   @impl true
   def init(spec) do
     Process.flag(:trap_exit, true)
-    Process.monitor(spec.queue)
     out = Pool.Config.data(["out", spec.key])
     me = self()
-    work = spawn_link(fn -> send(me, {:files, Pool.Files.ensure(spec.snapshot, node(spec.queue))}) end)
-    none = %{port: nil, step: nil, vars: nil, copy: nil, log: [], code: nil, paused: false, ran: 0, began: nil, bad: nil}
+
+    files =
+      if own?(spec),
+        do: fn -> Pool.Files.workspace(spec.snapshot, spec.own, me) end,
+        else: fn -> Pool.Files.ensure(spec.snapshot) end
+
+    work = spawn_link(fn -> send(me, {:files, files.()}) end)
+
+    none = %{
+      port: nil,
+      step: nil,
+      vars: nil,
+      copy: nil,
+      log: [],
+      code: nil,
+      paused: false,
+      ran: 0,
+      began: nil,
+      bad: nil,
+      output: nil,
+      start: now()
+    }
+
     {:ok, Map.merge(none, %{spec: spec, out: out, work: work})}
   end
 
   @impl true
   def handle_info({:files, {:error, why}}, s), do: finish(s, {:failed, "files: " <> why})
 
+  # Not its fault: it waits until a PC with the files is back.
+  def handle_info({:files, {:nowhere, why}}, s), do: finish(s, {:nofiles, why})
+
   def handle_info({:files, {:ok, dir}}, s) do
     File.rm_rf!(s.out)
     File.mkdir_p!(s.out)
     tools = for {k, v} <- Pool.Config.tools(), into: %{}, do: {"tool:" <> k, v}
     own = %{"files" => dir, "out" => s.out, "helper" => Pool.Config.helper(), "tasks" => Pool.Config.home("tasks")}
-    s = %{s | vars: s.spec.vars |> Map.merge(tools) |> Map.merge(own)}
+    dirs = Pool.Config.tools() |> Map.values() |> Enum.map_join(";", &(&1 |> Path.dirname() |> String.replace("/", "\\")))
+    s = %{s | vars: s.spec.vars |> Map.merge(tools) |> Map.merge(own) |> Map.put("tools", dirs)}
+    s = if own?(s.spec), do: %{s | output: File.open!(Path.join(s.out, "output.txt"), [:write, :delayed_write])}, else: s
 
     case s.spec.prepare do
       nil ->
@@ -62,6 +88,7 @@ defmodule Pool.Job do
   end
 
   def handle_info({port, {:data, {_, "O " <> text}}}, %{port: port} = s) do
+    if s.output, do: IO.binwrite(s.output, [text, "\n"])
     bad = s.bad || (String.contains?(text, s.spec.fail_on) && text) || nil
     {:noreply, %{s | log: Enum.take([text | s.log], 40), bad: bad}}
   end
@@ -104,6 +131,9 @@ defmodule Pool.Job do
       nil ->
         finish(s, {:failed, "the helper was stopped"})
 
+      9009 when s.output != nil ->
+        finish(s, {:unable, List.first(s.log, "the program is not there")})
+
       code ->
         # What it wrote may say why.
         why = "exit code #{code}" <> last_words(s.log)
@@ -126,15 +156,16 @@ defmodule Pool.Job do
     end
   end
 
-  def handle_info({:DOWN, _, :process, _, _}, s), do: {:stop, :normal, s}
-
   def handle_info({:EXIT, pid, why}, %{work: pid} = s) when why != :normal,
     do: finish(s, {:failed, "files: #{inspect(why, limit: 5)}"})
 
   def handle_info(_, s), do: {:noreply, s}
 
   @impl true
-  def handle_cast(:stop, s), do: {:stop, :normal, s}
+  def handle_cast(:stop, s) do
+    record(s, "stopped", nil)
+    {:stop, :normal, s}
+  end
 
   def handle_cast({:pause, pause?}, s) do
     if s.port && pause? != s.paused, do: Port.command(s.port, if(pause?, do: "pause\n", else: "resume\n"))
@@ -143,6 +174,7 @@ defmodule Pool.Job do
 
   @impl true
   def terminate(_, s) do
+    if s.output, do: File.close(s.output)
     # Closing the port makes pool-helper kill the program and everything it started.
     if s.port && Port.info(s.port), do: Port.close(s.port)
     remove(s.out, 10)
@@ -183,8 +215,17 @@ defmodule Pool.Job do
 
   defp send_back(s, result) do
     me = self()
-    to = node(s.spec.queue)
-    %{s | work: spawn_link(fn -> send(me, {:sent, result.(Pool.Files.send_results(s.out, s.spec.key, to))}) end)}
+    if s.output, do: File.close(s.output)
+
+    work = fn ->
+      if own?(s.spec) do
+        Pool.Files.collect(s.vars["files"], s.spec.own.prune, s.spec.own.out, Path.join(s.out, "files"))
+      end
+
+      send(me, {:sent, result.(Pool.Files.keep_result(s.out, s.spec.key))})
+    end
+
+    %{s | work: spawn_link(work), output: nil}
   end
 
   defp remove(dir, tries) do
@@ -194,12 +235,26 @@ defmodule Pool.Job do
     end
   end
 
+  defp own?(spec), do: spec[:own] != nil
+
   defp finish(s, result) do
+    case result do
+      {:done, _, took} -> record(s, "done", nil, took)
+      {:failed, why} -> record(s, "failed", why)
+      {:failed, why, _} -> record(s, "failed", why)
+      _ -> :ok
+    end
+
     tell(s, result)
     {:stop, :normal, s}
   end
 
-  defp tell(s, what), do: send(s.spec.queue, {:job, s.spec.key, what})
+  defp record(s, result, why, took \\ nil) do
+    about = s.spec[:about]
+    if about, do: Pool.Usage.job(about, s.spec.needs.cores, took || (now() - (s.began || s.start)) / 1000, result, why)
+  end
+
+  defp tell(s, what), do: GenServer.cast(s.spec[:queue] || Pool.Queue, {:job, s.spec.key, what})
   defp now, do: System.monotonic_time(:millisecond)
 
   defp last_words(log) do

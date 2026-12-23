@@ -29,25 +29,22 @@ defmodule Pool.Web.Api do
 
   def submit(conn, order), do: answer(conn, Pool.Queue.submit(order))
 
-  def cancel(conn, %{"id" => id}) do
-    case Integer.parse(id) do
-      {n, ""} -> answer(conn, Pool.Queue.cancel(n))
-      _ -> answer(conn, {:error, "not a batch number"})
-    end
-  end
+  def cancel(conn, %{"id" => id}), do: answer(conn, Pool.Queue.cancel(id))
 
   def node(conn, %{"name" => name, "on" => on}) when is_boolean(on), do: answer(conn, Pool.Queue.take_jobs(name, on))
 
-  def stop(conn, _) do
-    # The workers first. The answer still has to get out, so this service goes a moment later.
-    for n <- Node.list(), do: :erpc.cast(n, System, :stop, [])
-
-    spawn(fn ->
-      Process.sleep(500)
-      System.stop()
-    end)
-
+  @doc "Stops this PC, or with `all` every PC. The others do not start it again until its next sign-in."
+  def stop(conn, params) do
+    if params["all"] == true, do: for(n <- Node.list(), do: :erpc.cast(n, __MODULE__, :stop_here, []))
+    spawn(&stop_here/0)
     answer(conn, :ok)
+  end
+
+  def stop_here do
+    File.write!(Pool.Config.data("stopped"), "")
+    # The answer still has to get out.
+    Process.sleep(500)
+    System.stop()
   end
 
   defp answer(conn, :ok), do: json(conn, %{ok: true})
@@ -76,6 +73,7 @@ defmodule Pool.Web.Router do
   scope "/", Pool.Web do
     pipe_through :browser
     live "/", Dashboard
+    live "/usage", Usage
   end
 
   scope "/api", Pool.Web do

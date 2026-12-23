@@ -1,7 +1,7 @@
 defmodule Pool.Application do
   @moduledoc """
-  One program, two roles. The coordinator (HP-ENVY) has the queue, the dashboard and the tunnels.
-  Every PC, the coordinator too, reports its load and runs jobs.
+  The same program on every PC. Each one runs jobs, has the dashboard and a copy of the list of work, and can hand out the work.
+  Which one does that is settled among them, see Pool.Queue.
   """
   use Application
 
@@ -15,22 +15,19 @@ defmodule Pool.Application do
     Pool.Config.load!()
     join_network!()
     File.mkdir_p!(Pool.Config.data([]))
+    links = for {name, n} <- Pool.Config.get().nodes, name != Pool.Config.me(), n.online, do: {Pool.Link, name}
 
-    worker = [
+    [
       {Task.Supervisor, name: Pool.Tasks},
+      {Phoenix.PubSub, name: Pool.PubSub},
+      Pool.Usage,
       Pool.Files,
+      Pool.Mirror,
       Pool.Lock,
       {DynamicSupervisor, name: Pool.Jobs, strategy: :one_for_one, max_restarts: 1000},
-      Pool.Load
-    ]
-
-    if Pool.Config.main?() do
-      links = for {name, n} <- Pool.Config.get().nodes, name != Pool.Config.me(), n.online, do: {Pool.Link, name}
-      web = configure_web()
-      worker ++ [{Phoenix.PubSub, name: Pool.PubSub}, {Pool.Queue, []}] ++ links ++ [web]
-    else
-      worker ++ [Pool.Lifeline]
-    end
+      {Pool.Queue, []},
+      Pool.Host
+    ] ++ links ++ [configure_web()]
   end
 
   defp join_network! do

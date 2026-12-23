@@ -2,7 +2,6 @@
   "cluster_name": "envy-cluster",
   "dev_root": "E:\\dev",
   "pool": {
-    "main": "main",
     "web_port": 4747,
     "tools": {
       "godot": "E:/dev/toolchains/godot/*/Godot_*_console.exe",
@@ -22,6 +21,8 @@
       "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"],
       "pool": {
         "port": 47700,
+        "home": "E:/dev/envy-pool",
+        "laptop": true,
         "gpu_slots": 2,
         "tools": { "cargo": "E:/dev/toolchains/cargo-home/bin/cargo.exe" },
         "env": { "CARGO_HOME": "E:\\dev\\toolchains\\cargo-home", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }
@@ -39,6 +40,8 @@
       "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"],
       "pool": {
         "port": 47701,
+        "home": "E:/dev/worker/envy-pool",
+        "laptop": true,
         "gpu_slots": 2,
         "tools": { "cargo": "C:/Users/ranzc/.cargo/bin/cargo.exe" }
       }
@@ -53,7 +56,7 @@
       "ram_gb": 0,
       "gpu": "NVIDIA RTX 2080 Ti (11 GB VRAM)",
       "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"],
-      "pool": { "port": 47702, "gpu_slots": 1 }
+      "pool": { "port": 47702, "home": "E:/dev/envy-pool", "gpu_slots": 1, "gpu_gb": 11, "tools": { "cargo": "C:/Users/*/.cargo/bin/cargo.exe" } }
     }
   ]
 }

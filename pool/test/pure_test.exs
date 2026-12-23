@@ -1,6 +1,6 @@
 defmodule Pool.PureTest do
   use ExUnit.Case, async: true
-  alias Pool.{Load, Plan, Policy, Type}
+  alias Pool.{Host, Merge, Plan, Policy, Type}
 
   @quiet %{
     cpu: 5,
@@ -15,42 +15,68 @@ defmodule Pool.PureTest do
     battery: 100,
     cores: 8
   }
-  defp after_reports(list), do: Enum.reduce(list, Policy.new(), &Policy.update(&2, Map.merge(@quiet, &1))).mode
-
-  test "the mode follows what the owner does" do
-    assert after_reports([%{}]) == :free
-    assert after_reports([%{idle: 3}]) == :light
-    assert after_reports([%{ac: 0}]) == :battery
-    assert after_reports([%{full: 1}]) == :busy
+  defp after_reports(list, cores \\ 8) do
+    reports = Enum.map(list, &Map.merge(%{@quiet | cores: cores}, &1))
+    Policy.may(Enum.reduce(reports, Policy.new(), &Policy.update(&2, &1)), List.last(reports), 2)
   end
 
-  test "a short peak does not count as busy, a long one does, and it takes a while to calm down" do
-    peak = %{user_cpu: 90}
-    assert after_reports([peak, peak, %{}]) == :free
-    assert after_reports([peak, peak, peak]) == :busy
-    assert after_reports([%{user_gpu: 80}, %{user_gpu: 80}, %{user_gpu: 80}]) == :busy
-    assert after_reports(List.duplicate(peak, 3) ++ List.duplicate(%{}, 4)) == :busy
-    assert after_reports(List.duplicate(peak, 3) ++ List.duplicate(%{}, 5)) == :free
+  test "what the owner leaves free is used, with a margin" do
+    assert %{mode: :free, cores: 7, gpu: 2, ram: 6500} = after_reports([%{user_cpu: 2}])
+    assert %{mode: :light, cores: 6} = after_reports([%{user_cpu: 2, idle: 3}])
+    assert %{mode: :light, cores: 9} = after_reports([%{user_cpu: 2, idle: 3}], 12)
+    assert %{mode: :battery, cores: 0, limit: 0, gpu: 0} = after_reports([%{ac: 0}])
+    assert after_reports([%{ram_free: 1000}]).ram == 0
   end
 
-  test "load by the pool itself does not make a PC busy" do
-    assert after_reports(List.duplicate(%{cpu: 100, user_cpu: 4, gpu: 100, user_gpu: 1}, 10)) == :free
+  test "a light game leaves room, a heavy one does not, and after it the PC takes work again within seconds" do
+    game = %{full: 1, idle: 0}
+    assert %{mode: :light, cores: 7, gpu: 1} = after_reports([Map.merge(game, %{user_cpu: 10, user_gpu: 25})], 12)
+    heavy = Map.merge(game, %{user_cpu: 70, user_gpu: 97})
+    assert %{mode: :busy, cores: 0, gpu: 0} = after_reports([heavy], 12)
+    assert %{cores: 2} = after_reports([heavy, %{idle: 0}])
+    assert %{cores: 5, gpu: 2} = after_reports([heavy | List.duplicate(%{idle: 0}, 7)])
   end
 
-  test "the owner always keeps something" do
-    assert Policy.cores(:free, 8) == 7
-    assert Policy.cores(:light, 8) == 4
-    assert Policy.cores(:busy, 8) == 0
-    assert Policy.ram(%{ram_free: 1000}) == 0
+  test "load by the pool itself does not count" do
+    assert after_reports(List.duplicate(%{cpu: 100, user_cpu: 2, gpu: 100, user_gpu: 1}, 10)).cores == 7
+  end
+
+  defp job(key, more \\ %{}), do: Map.merge(%{key: key, cores: 2, gpu: false, paused: false}, more)
+
+  test "running jobs are paused only when they stay in the way, the newest first, and go on later" do
+    jobs = [job("1"), job("2"), job("3")]
+    may = %{mode: :light, cores: 2, limit: 4, gpu: 1}
+    {p, []} = Policy.pause(Policy.new(), may, jobs)
+    {p, []} = Policy.pause(p, may, jobs)
+    {p, ["3"]} = Policy.pause(p, may, jobs)
+    jobs = [job("1"), job("2"), job("3", %{paused: true})]
+    {p, ["3"]} = Policy.pause(p, may, jobs)
+    assert {_, []} = Policy.pause(p, %{may | cores: 6}, jobs)
+  end
+
+  test "on battery everything waits at once, and a heavy game stops only the jobs that need graphics" do
+    assert {_, ["2", "1"]} = Policy.pause(Policy.new(), %{mode: :battery, cores: 0, limit: 0, gpu: 0}, [job("1"), job("2")])
+    p = %{Policy.new() | over: 2}
+    assert {_, ["1"]} = Policy.pause(p, %{mode: :light, cores: 8, limit: 8, gpu: 0}, [job("1", %{gpu: true}), job("2")])
   end
 
   defp task(id, opts \\ []) do
     needs = Map.merge(%{cores: 2, ram_mb: 1000, gpu: false, tools: []}, Map.new(opts[:needs] || []))
-    %{id: id, type: "t", needs: needs, avoid: opts[:avoid] || []}
+
+    %{
+      id: id,
+      home: opts[:home] || "a",
+      type: "t",
+      needs: needs,
+      avoid: opts[:avoid] || [],
+      unable: opts[:unable] || [],
+      cache: opts[:cache]
+    }
   end
 
   defp pc(name, opts \\ []) do
-    Map.merge(%{name: name, cores: 8, total: 8, ram: 8000, gpu: 1, gpu_slots: 1, tools: ["godot"]}, Map.new(opts))
+    free = %{name: name, cores: 8, total: 8, ram: 8000, gpu: 1, gpu_slots: 1, tools: ["godot"], cache: %{}, own: %{}, thirst: 0}
+    Map.merge(free, Map.new(opts))
   end
 
   test "work is spread and never more than fits" do
@@ -71,11 +97,69 @@ defmodule Pool.PureTest do
     assert [{1, "b"}] = Plan.assign([task(1)], [pc("a"), pc("b")], %{{"t", "a"} => 9.0, {"t", "b"} => 3.0})
   end
 
+  test "a laptop goes before a desktop when that makes little difference" do
+    pcs = [pc("a", thirst: 1), pc("b")]
+    assert [{1, "b"}] = Plan.assign([task(1)], pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 3.3})
+    assert [{1, "a"}] = Plan.assign([task(1)], pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 6.0})
+    # Full laptops do not hold up work.
+    assert length(Plan.assign(for(i <- 1..8, do: task(i)), pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 3.0})) == 8
+  end
+
+  test "work from two PCs takes turns" do
+    queued = [task({1, 0}), task({1, 1}), task({1, 2}), task({2, 0}, home: "b"), task({2, 1}, home: "b")]
+    assert Enum.map(Plan.fair(queued, []), & &1.home) == ["a", "b", "a", "b", "a"]
+    assert Enum.map(Plan.fair(queued, [task({1, 3}), task({1, 4})]), & &1.home) == ["b", "b", "a", "a", "a"]
+  end
+
+  test "what is compiled for one copy waits for the jobs with another" do
+    x = {"phloem", "x"}
+    y = {"phloem", "y"}
+    assert [{1, "a"}, {2, "a"}] = Plan.assign([task(1, cache: x), task(2, cache: x), task(3, cache: y)], [pc("a")], %{})
+    assert [] = Plan.assign([task(1, cache: x)], [pc("a", cache: %{"phloem" => "y"})], %{})
+    # Each PC compiles what was handed in there first.
+    pcs = [pc("a", own: %{"phloem" => "x"}), pc("b", own: %{"phloem" => "y"})]
+    assert [{1, "a"}, {2, "b"}] = Plan.assign([task(1, cache: x), task(2, cache: y)], pcs, %{})
+  end
+
+  defp list(status, tasks, more \\ %{}) do
+    tasks = for {i, t} <- tasks, into: %{}, do: {{1, i}, Map.merge(%{status: :queued, turn: 1, fails: 0, by: nil}, Map.new(t))}
+    batch = %{status: status, owed: false}
+    Map.merge(%{batches: %{1 => batch}, tasks: tasks, seconds: %{}, off: [], events: [], next: 2}, more)
+  end
+
+  test "two lists become one, and nothing that was done is done again" do
+    a =
+      list(:working, %{
+        0 => [status: :done, by: "a"],
+        1 => [status: :running, turn: 2, by: "a"],
+        2 => [turn: 3],
+        3 => [status: :running]
+      })
+
+    b = list(:working, %{0 => [turn: 5], 1 => [status: :done, by: "b"], 2 => [status: :running, turn: 1], 3 => []}, %{next: 7})
+
+    for m <- [Merge.merge(a, b), Merge.merge(b, a)] do
+      assert %{status: :done, by: "a"} = m.tasks[{1, 0}]
+      assert %{status: :done, by: "b"} = m.tasks[{1, 1}]
+      assert %{status: :queued, turn: 3} = m.tasks[{1, 2}]
+      assert %{status: :running} = m.tasks[{1, 3}]
+      assert m.next == 7
+    end
+
+    over = list(:cancelled, %{0 => [status: :cancelled]})
+    assert %{batches: %{1 => %{status: :cancelled}}, tasks: %{{1, 0} => %{status: :cancelled}}} = Merge.merge(a, over)
+  end
+
   test "a retry goes elsewhere, and waits for it, unless there is no other PC" do
     assert [{1, "b"}] = Plan.assign([task(1, avoid: ["a"])], [pc("a"), pc("b")], %{})
     assert Plan.assign([task(1, avoid: ["a"])], [pc("a"), pc("b", cores: 0)], %{}) == []
     assert [{1, "a"}] = Plan.assign([task(1, avoid: ["a"])], [pc("a")], %{})
     assert [{1, "a"}] = Plan.assign([task(1, avoid: ["a", "b"])], [pc("a"), pc("b", cores: 0)], %{})
+  end
+
+  test "a PC without the program is left out" do
+    assert [{1, "b"}] = Plan.assign([task(1, unable: ["a"])], [pc("a"), pc("b")], %{})
+    assert [] = Plan.assign([task(1, unable: ["a"])], [pc("a")], %{})
   end
 
   test "commands are filled in without ever splitting a value" do
@@ -101,7 +185,7 @@ defmodule Pool.PureTest do
 
   test "a PC can have its own programs and environment" do
     json = %{
-      "pool" => %{"main" => "a", "web_port" => 1, "tools" => %{"x" => "all", "y" => "all"}},
+      "pool" => %{"web_port" => 1, "tools" => %{"x" => "all", "y" => "all"}},
       "nodes" => [
         %{"alias" => "a", "pool" => %{"port" => 1, "tools" => %{"y" => "own"}, "env" => %{"E" => "1"}}},
         %{"alias" => "b", "pool" => %{"port" => 2}}
@@ -120,7 +204,7 @@ defmodule Pool.PureTest do
   end
 
   test "a load line is read" do
-    Load.keys()
-    assert %{cpu: 12, idle: 30} = Load.parse("cpu=12 idle=30")
+    Host.keys()
+    assert %{cpu: 12, idle: 30} = Host.parse("cpu=12 idle=30")
   end
 end
