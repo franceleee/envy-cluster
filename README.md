@@ -26,7 +26,7 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously. `pool shots` does this better.
 
 ## Envy Pool (`pool`)
-Every PC runs the same pool, and none is in charge. Hand in work on any of them, and each piece goes to a PC that has room for it now. It starts by itself at sign-in, without a window. Open **Envy Pool** from the desktop to see who does what, and **Usage** there for the history.
+Every PC runs the same pool, and none is in charge. Hand in work on any of them, and each piece goes to a PC that has room for it now. It starts by itself at sign-in, without a window. Open **Envy Pool** from the desktop to see who does what, and **Usage** there for what it saved you.
 
 In the folder of any project:
 - `pool run "cargo test"`: any command, on the PC with the most room. Shows its output and ends with its exit code.
@@ -51,6 +51,11 @@ For Phloem:
 | On battery | everything, jobs wait |
 
 Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room. When two PCs would finish a piece about as fast, a laptop goes before a desktop, because it needs less electricity.
+
+**What it saved you** is on the Usage page, for a day or the last 30: the work done, how long you waited, about how long that would have taken without the pool, and the same per job. Work that was handed in on one PC at the same time counts as one wait.
+- "Without the pool" is an estimate (`pool/lib/pool/saved.ex`): the same pieces on only the PC they were handed in on, as many side by side as fit in what other programs left free then. What ran elsewhere counts with the time it takes there, from pieces that both PCs did before. With fewer than 5 of those there is no estimate.
+- It is rather too low than too high. A Phloem check that really ran on one PC took 242 seconds, and the estimate for it was 191.
+- Jobs from before version 0.2.1 count from the start of their first piece, because it was not written down when they were handed in.
 
 **When a PC disappears:** every PC has the list of work, the files and the results. One of them, the lead, hands out the work. If it disappears, or its owner needs all of it for 30 seconds, the most capable PC that is available goes on.
 - Pieces on the other PCs just keep running. What ran on the lost one starts again, divided over the ones that are left.

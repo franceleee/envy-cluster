@@ -257,7 +257,10 @@ defmodule Pool.Queue do
   def handle_cast({:report, name, report}, s) when is_map_key(s.nodes, name) do
     n = %{s.nodes[name] | report: report, at: now()}
     n = if n.link in [nil, :lost], do: %{n | link: :connected}, else: n
-    n = if n[:known] == false and is_map(report[:who]), do: Map.merge(n, Map.reject(report.who, fn {_, v} -> v == nil end)), else: n
+
+    n =
+      if n[:known] == false and is_map(report[:who]), do: Map.merge(n, Map.reject(report.who, fn {_, v} -> v == nil end)), else: n
+
     s = %{put_in(s.nodes[name], n) | dirty: true}
     s = s |> whose_lead(name, report.lead) |> check_jobs(name, report)
     {:noreply, settled(s)}
@@ -907,7 +910,7 @@ defmodule Pool.Queue do
       snapshot: b.snapshot,
       run: b.type["run"],
       batch: public(bid),
-      about: %{batch: b.name, type: t.type, item: t.item, home: t.home},
+      about: %{batch: b.name, type: t.type, item: t.item, home: t.home, id: public(bid), made: b.made, gpu: t.needs.gpu},
       needs: t.needs,
       prepare: b.type["prepare"],
       own: if(own?(b), do: %{project: "#{b.home} #{b.project}", prune: b.type["prune"], out: b.type["out"] || []}),
@@ -1206,6 +1209,7 @@ defmodule Pool.Queue do
             hostname: n.hostname,
             cpu: n.cpu,
             online: n.online,
+            gpu_slots: n.gpu_slots,
             on: name not in s.off,
             mode: if(may, do: may.mode, else: :away),
             link: if(is_binary(n.link), do: n.link),

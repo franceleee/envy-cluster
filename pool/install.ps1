@@ -205,6 +205,8 @@ Set-Location '$build\pool'
 `$ErrorActionPreference = 'Continue'
 mix.bat deps.get --check-locked | Out-Null; if (`$LASTEXITCODE) { throw 'packages' }
 `$env:MIX_ENV = 'test'; mix.bat test; if (`$LASTEXITCODE) { throw 'tests' }
+# Without what an earlier version left there.
+if (Test-Path '_build\prod\rel') { Remove-Item '_build\prod\rel' -Recurse -Force }
 `$env:MIX_ENV = 'prod'; mix.bat release --overwrite --quiet; if (`$LASTEXITCODE) { throw 'release' }
 `$ErrorActionPreference = 'Stop'
 `$s = '$build\stage'; if (Test-Path `$s) { Remove-Item `$s -Recurse -Force }

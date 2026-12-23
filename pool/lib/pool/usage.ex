@@ -33,7 +33,7 @@ defmodule Pool.Usage do
   def handle_cast({:sample, r, jobs}, list) do
     ram = 100 * (r.ram_total - r.ram_free) / max(r.ram_total, 1)
     own = min(100 * Map.get(r, :own_ram, 0) / max(r.ram_total, 1), ram)
-    {:noreply, [[r.cpu - r.user_cpu, r.user_cpu, r.gpu - r.user_gpu, r.user_gpu, own, ram - own, jobs] | list]}
+    {:noreply, [[r.cpu - r.user_cpu, r.user_cpu, r.gpu - r.user_gpu, r.user_gpu, own, ram - own, jobs, r.cores] | list]}
   end
 
   def handle_cast({:job, a, cores, seconds, result, why}, list) do
@@ -47,7 +47,10 @@ defmodule Pool.Usage do
       cores,
       Float.round(seconds / 1, 1),
       result,
-      why && String.slice(why, 0, 200)
+      why && String.slice(why, 0, 200),
+      a.id,
+      a.made,
+      a.gpu
     ])
 
     {:noreply, list}
@@ -119,7 +122,10 @@ defmodule Pool.Usage do
         minutes = for {"m", at, values} <- lines, do: {at, values}
 
         jobs =
-          for {"j", at, [batch, type, item, home, cores, seconds, result, why]} <- lines do
+          for {"j", at, [batch, type, item, home, cores, seconds, result, why | more]} <- lines do
+            # Up to 0.2.0 this was not written down.
+            [id, made, gpu] = if more == [], do: [nil, nil, type in ["phloem-godot", "godot-shots"]], else: more
+
             %{
               at: at,
               pc: pc,
@@ -130,7 +136,10 @@ defmodule Pool.Usage do
               cores: cores,
               seconds: seconds,
               result: result,
-              why: why
+              why: why,
+              id: id,
+              made: made,
+              gpu: gpu
             }
           end
 
@@ -144,7 +153,7 @@ defmodule Pool.Usage do
     :calendar.datetime_to_gregorian_seconds(utc) - 62_167_219_200
   end
 
-  @doc "Averages per part of the time: a list of `{part, [cpu pool, cpu rest, gpu pool, gpu rest, ram pool, ram rest, jobs] | nil}`."
+  @doc "Averages per part of the time: a list of `{part, [cpu pool, cpu rest, gpu pool, gpu rest, ram pool, ram rest, jobs, threads] | nil}`."
   def parts(minutes, from, length, count) do
     groups = Enum.group_by(minutes, fn {at, _} -> div(at - from, length) end, &elem(&1, 1))
     for i <- 0..(count - 1), do: {i, groups[i] && average(groups[i])}
