@@ -48,7 +48,7 @@ For Phloem:
 | Processor | what other programs use, plus 1 thread, or a quarter of them when you touched the PC in the last 2 minutes, or a third with a full screen app |
 | Graphics | fewer jobs the more others use it, none from about half |
 | Memory | 1.5 GB, or 2.5 GB with a full screen app |
-| On battery | everything, jobs wait |
+| On battery | everything, jobs wait (unless `battery_min` is set for that PC in `cluster.json`, in which case jobs run down to that percentage) |
 
 Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room. When two PCs would finish a piece about as fast, a laptop goes before a desktop, because it needs less electricity.
 

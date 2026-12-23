@@ -25,9 +25,15 @@ defmodule Pool.Policy do
   defp level(old, new), do: old * 0.7 + new * 0.3
 
   @doc "What jobs may use now. `limit` is for jobs that already run: only above it some have to pause."
-  def may(_, %{ac: 0}, _), do: %{mode: :battery, cores: 0, limit: 0, gpu: 0, ram: 0}
+  def may(p, r, gpu_slots, battery_min \\ nil)
 
-  def may(p, r, gpu_slots) do
+  def may(_, %{ac: 0}, _, nil), do: %{mode: :battery, cores: 0, limit: 0, gpu: 0, ram: 0}
+
+  def may(_, %{ac: 0, battery: b}, _, min) when is_integer(min) and b < min do
+    %{mode: :battery, cores: 0, limit: 0, gpu: 0, ram: 0}
+  end
+
+  def may(p, r, gpu_slots, _battery_min) do
     left = round(r.cores * (1 - p.cpu / 100))
     cores = max(left - margin(r), 0)
 

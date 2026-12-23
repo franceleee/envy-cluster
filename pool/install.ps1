@@ -177,7 +177,13 @@ $repo   = Split-Path $PSScriptRoot
 function Invoke-Worker([string]$Script) {
     $full = "`$ProgressPreference = 'SilentlyContinue'; `$ErrorActionPreference = 'Stop'; $Script"
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($full))
-    ssh -n worker "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -notmatch '^\*\*|CLIXML|^<Objs' } | Out-Host
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        ssh -n worker "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -notmatch '^\*\*|CLIXML|^<Objs' } | Out-Host
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     if ($LASTEXITCODE -ne 0) { throw "That failed on the worker" }
 }
 

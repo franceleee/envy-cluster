@@ -32,6 +32,7 @@ defmodule Pool.Config do
            thirst: if(p["laptop"], do: 0, else: 1),
            port: p["port"],
            gpu_slots: p["gpu_slots"] || 0,
+           battery_min: p["battery_min"],
            tools: p["tools"] || %{},
            env: p["env"] || %{},
            web_port: p["web_port"],

@@ -23,6 +23,7 @@
         "port": 47700,
         "home": "E:/dev/envy-pool",
         "laptop": true,
+        "battery_min": 30,
         "gpu_slots": 2,
         "tools": { "cargo": "E:/dev/toolchains/cargo-home/bin/cargo.exe" },
         "env": { "CARGO_HOME": "E:\\dev\\toolchains\\cargo-home", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }

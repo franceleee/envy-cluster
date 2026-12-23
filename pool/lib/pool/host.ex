@@ -42,9 +42,9 @@ defmodule Pool.Host do
   @impl true
   def handle_info({port, {:data, {:eol, "L " <> line}}}, %{port: port} = s) do
     r = parse(line)
-    slots = Pool.Config.get().nodes[Pool.Config.me()].gpu_slots
+    me = Pool.Config.get().nodes[Pool.Config.me()]
     policy = Policy.update(s.policy, r)
-    may = Policy.may(policy, r, slots)
+    may = Policy.may(policy, r, me.gpu_slots, me.battery_min)
     {policy, wait} = Policy.pause(policy, may, s.jobs)
 
     jobs =
