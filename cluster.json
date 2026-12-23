@@ -4,7 +4,10 @@
   "pool": {
     "main": "main",
     "web_port": 4747,
-    "tools": { "godot": "E:/dev/toolchains/godot/*/Godot_*_console.exe" }
+    "tools": {
+      "godot": "E:/dev/toolchains/godot/*/Godot_*_console.exe",
+      "powershell": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    }
   },
   "nodes": [
     {
@@ -17,7 +20,12 @@
       "ram_gb": 32,
       "gpu": "AMD Radeon Vega 7 (iGPU)",
       "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"],
-      "pool": { "port": 47700, "gpu_slots": 2 }
+      "pool": {
+        "port": 47700,
+        "gpu_slots": 2,
+        "tools": { "cargo": "E:/dev/toolchains/cargo-home/bin/cargo.exe" },
+        "env": { "CARGO_HOME": "E:\\dev\\toolchains\\cargo-home", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }
+      }
     },
     {
       "alias": "worker",
@@ -29,7 +37,11 @@
       "ram_gb": 16,
       "gpu": "AMD Radeon Vega 7 (iGPU)",
       "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"],
-      "pool": { "port": 47701, "gpu_slots": 2 }
+      "pool": {
+        "port": 47701,
+        "gpu_slots": 2,
+        "tools": { "cargo": "C:/Users/ranzc/.cargo/bin/cargo.exe" }
+      }
     },
     {
       "alias": "desktop",

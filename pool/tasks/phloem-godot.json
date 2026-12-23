@@ -1,0 +1,9 @@
+{
+  "name": "phloem-godot",
+  "about": "Phloem's Godot checks. An item is a script in godot_demo/tests, such as verify_game.",
+  "files": ["Cargo.toml", "Cargo.lock", "crates/**", "frameworks/**", "plants/**", "reference/**", "environments/**", "test_setups/**", "godot_demo/**", "cache/prices.json"],
+  "prepare": {"cache": "phloem", "timeout_s": 1800, "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-prepare.ps1", "-Files", "{files}", "-Cache", "{cache}", "-Cargo", "{tool:cargo}", "-Godot", "{tool:godot}", "-Threads", "{threads}"]},
+  "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-godot.ps1", "-Files", "{files}", "-Cache", "{cache}", "-Out", "{out}", "-Godot", "{tool:godot}", "-Check", "{item}"],
+  "needs": {"cores": 2, "ram_mb": 1500, "gpu": true},
+  "timeout_s": 300
+}

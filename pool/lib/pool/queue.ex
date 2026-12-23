@@ -264,7 +264,7 @@ defmodule Pool.Queue do
     # A PC that is connected but says nothing is not trusted with work.
     silent = for {name, %{at: at} = n} when at != nil <- s.nodes, n.report, now() - at > @silent_after, do: name
     s = Enum.reduce(silent, s, &lost(&2, &1))
-    s = move_paused(s)
+    s = s |> move_paused() |> move_waiting()
     if s.dirty && Process.whereis(Pool.PubSub), do: Phoenix.PubSub.broadcast(Pool.PubSub, "pool", {:pool, picture(s)})
     {:noreply, %{s | dirty: false}}
   end
@@ -275,6 +275,8 @@ defmodule Pool.Queue do
 
   defp job(s, t, :running), do: put_task(s, %{t | stage: :running, since: now()})
 
+  defp job(s, t, :preparing), do: put_task(s, %{t | stage: :preparing})
+
   defp job(s, t, {:done, files, took}) do
     key = {t.type, t.node}
     each = took / length(t.items)
@@ -283,11 +285,16 @@ defmodule Pool.Queue do
     %{s | seconds: seconds} |> put_task(t) |> changed() |> settle(elem(t.id, 0))
   end
 
-  defp job(s, t, {:failed, why}) do
-    t = %{t | fails: t.fails + 1, error: why, avoid: Enum.uniq([t.node | t.avoid])}
+  defp job(s, t, {:failed, why}), do: job(s, t, {:failed, why, []})
+
+  defp job(s, t, {:failed, why, files}) do
+    t = %{t | fails: t.fails + 1, avoid: Enum.uniq([t.node | t.avoid])}
     s = event(s, "#{t.item} failed on #{label(s, t.node)}: #{why}")
-    status = if t.fails >= @tries, do: :failed, else: :queued
-    s |> put_task(%{idle(t) | status: status, done_by: if(status == :failed, do: t.node)}) |> changed() |> settle(elem(t.id, 0))
+    last? = t.fails >= @tries
+    ended = %{idle(t) | status: if(last?, do: :failed, else: :queued), error: why, files: files, done_key: t.key}
+    # Kept when the next try works: a failure on one PC only is worth knowing.
+    ended = Map.put(ended, :earlier, if(last?, do: nil, else: "#{label(s, t.node)}: #{why}"))
+    s |> put_task(%{ended | done_by: if(last?, do: t.node)}) |> changed() |> settle(elem(t.id, 0))
   end
 
   # The PC is to blame, not the task.
@@ -342,17 +349,49 @@ defmodule Pool.Queue do
         t.paused && now() - t.paused > @move_after && Enum.any?(rooms, &Plan.fits?(t.needs, &1)) && t
       end)
 
-    if stuck do
-      stop_job(stuck)
+    if stuck, do: move(s, stuck), else: s
+  end
 
+  # The last tasks of a batch need not wait for a PC that is still compiling, when another one has that done and has room.
+  defp move_waiting(s) do
+    waiting = for {_, %{stage: :preparing} = t} <- s.tasks, do: t
+
+    if waiting == [] or Enum.any?(s.tasks, fn {_, t} -> t.status == :queued end) do
       s
-      |> event("#{stuck.item}: starts again on another PC")
-      |> put_task(%{idle(stuck) | status: :queued})
-      |> changed()
-      |> schedule()
     else
-      s
+      rooms = rooms(s)
+
+      late =
+        Enum.find(waiting, fn t ->
+          Enum.any?(
+            rooms,
+            &(&1.name != t.node and &1.name not in t.avoid and Plan.fits?(t.needs, &1) and prepared?(s, t, &1.name))
+          )
+        end)
+
+      # Only once: it never comes back to the PC it left.
+      if late, do: move(s, %{late | avoid: [late.node | late.avoid]}), else: s
     end
+  end
+
+  # Only by batches that still run: after them another copy may have been prepared there.
+  defp prepared?(s, t, node) do
+    what = &{elem(s.batches[elem(&1.id, 0)].snapshot, 0), s.batches[elem(&1.id, 0)].type["prepare"]}
+
+    Enum.any?(s.tasks, fn {_, o} ->
+      ((o.stage == :running and o.node == node) or (o.status == :done and o.done_by == node)) and
+        s.batches[elem(o.id, 0)].status == :working and what.(o) == what.(t)
+    end)
+  end
+
+  defp move(s, t) do
+    stop_job(t)
+
+    s
+    |> event("#{t.item}: starts again on another PC")
+    |> put_task(%{idle(t) | status: :queued})
+    |> changed()
+    |> schedule()
   end
 
   defp stop_job(%{pid: pid}) when is_pid(pid), do: GenServer.cast(pid, :stop)
@@ -407,14 +446,30 @@ defmodule Pool.Queue do
       queue: self(),
       snapshot: b.snapshot,
       run: b.type["run"],
+      batch: bid,
+      prepare: b.type["prepare"],
+      env: b.type["env"] || %{},
       timeout: b.type["timeout_s"] || 600,
       expect: b.type["expect"] || [],
       fail_on: b.type["fail_on"] || [],
-      vars: Map.merge(b.params, %{"item" => hd(t.items), "items" => t.items, "name" => b.name, "index" => to_string(i)})
+      vars:
+        Map.merge(b.params, %{
+          "item" => hd(t.items),
+          "items" => t.items,
+          "name" => b.name,
+          "index" => to_string(i),
+          "threads" => to_string(threads(s, node))
+        })
     }
 
     s.launch.(node, spec, self())
     %{put_task(s, %{t | status: :running, stage: :files, node: node, key: key, turn: turn, since: nil}) | dirty: true}
+  end
+
+  # What preparing may use: the other jobs wait for it anyway.
+  defp threads(s, node) do
+    n = s.nodes[node]
+    max(Policy.cores(n.policy.mode, n.report.cores), 1)
   end
 
   # Not in this process: a PC that just went to sleep answers only when the heartbeat gives up.
@@ -465,7 +520,16 @@ defmodule Pool.Queue do
     outputs = for t <- tasks, f <- Enum.sort(t.files), do: Pool.Config.data(["results", t.done_key, f])
 
     vars =
-      Map.merge(b.params, %{"name" => b.name, "project" => b.project, "helper" => Pool.Config.helper(), "outputs" => outputs})
+      b.params
+      |> Map.merge(Map.new(Pool.Config.tools(), fn {k, v} -> {"tool:" <> k, v} end))
+      |> Map.merge(%{
+        "name" => b.name,
+        "project" => b.project,
+        "helper" => Pool.Config.helper(),
+        "tasks" => Pool.Config.home("tasks"),
+        "data" => Pool.Config.data([]),
+        "outputs" => outputs
+      })
 
     result = if b.type["result"], do: [b.type["result"]] |> Type.fill(vars) |> hd()
 
@@ -537,6 +601,9 @@ defmodule Pool.Queue do
     ArgumentError -> :damaged
   end
 
+  defp log(%{status: :failed, files: [_ | _], done_key: key}), do: Pool.Config.data(["results", key])
+  defp log(_), do: nil
+
   defp now, do: System.monotonic_time(:millisecond)
   defp now_s, do: System.os_time(:second)
   defp label(s, name), do: s.nodes[name][:hostname] || name
@@ -569,8 +636,8 @@ defmodule Pool.Queue do
           tasks =
             for t <- tasks_of(s, id) do
               t
-              |> Map.take([:item, :status, :stage, :seconds, :error, :drops, :fails])
-              |> Map.merge(%{node: t.node || t.done_by, paused: t.paused != nil})
+              |> Map.take([:item, :status, :stage, :seconds, :error, :drops, :fails, :earlier])
+              |> Map.merge(%{node: t.node || t.done_by, paused: t.paused != nil, log: log(t)})
             end
 
           b

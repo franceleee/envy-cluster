@@ -19,7 +19,7 @@ if ($OnThisPc) {
     Start-Sleep -Milliseconds 800
     if ($Uninstall) {
         Unregister-ScheduledTask $task -Confirm:$false -ErrorAction SilentlyContinue
-        foreach ($d in "app", "tasks", "logs") { if (Test-Path "$root\$d") { Remove-Item "$root\$d" -Recurse -Force } }
+        foreach ($d in "app", "tasks", "logs", "data\blobs", "data\work", "data\cache", "data\results", "data\out") { if (Test-Path "$root\$d") { Remove-Item "$root\$d" -Recurse -Force } }
         Get-ChildItem $root -File | Remove-Item -Force
         Write-Output "${env:COMPUTERNAME}: Envy Pool is removed"
         return
@@ -36,6 +36,10 @@ if ($OnThisPc) {
     }
     # Only this account may read the shared secret.
     icacls "$root\data" /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" /Q | Out-Null
+    # The new scripts may prepare in another way.
+    Remove-Item "$root\data\cache\*\ready", "$root\data\cache\*\failed" -ErrorAction SilentlyContinue
+    # Thousands of copied and compiled files that nobody searches for.
+    attrib +I "$root\data" | Out-Null; attrib +I "$root\data\*" /S /D | Out-Null
     [IO.File]::WriteAllText("$root\start.cmd", "@echo off`r`nset POOL_HOME=$root`r`nset POOL_NODE=$Node`r`ncd /d `"$root`"`r`ncall app\bin\pool.bat start`r`n")
     $action = New-ScheduledTaskAction -Execute "$root\pool-start.exe" -Argument "start `"$root\logs\pool.log`" cmd.exe /d /c `"$root\start.cmd`"" -WorkingDirectory $root
     $who = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited

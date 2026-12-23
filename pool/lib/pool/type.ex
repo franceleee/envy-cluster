@@ -16,14 +16,20 @@ defmodule Pool.Type do
   end
 
   def check!(%{"name" => n, "run" => [_ | _], "files" => f, "needs" => %{"cores" => _, "ram_mb" => _}} = type)
-      when is_binary(n) and is_list(f),
-      do: type
+      when is_binary(n) and is_list(f) do
+    case type["prepare"] do
+      nil -> type
+      %{"cache" => c, "run" => [_ | _]} when is_binary(c) -> type
+      _ -> raise ArgumentError, "prepare needs a cache and a run: #{n}"
+    end
+  end
 
   def check!(other), do: raise(ArgumentError, "not a complete task file: #{inspect(other["name"])}")
 
   def needs(type) do
     n = type["needs"]
-    tools = for word <- type["run"], [_, tool] <- Regex.scan(~r/\{tool:([\w.-]+)\}/, word), uniq: true, do: tool
+    words = type["run"] ++ (type["prepare"]["run"] || [])
+    tools = for word <- words, [_, tool] <- Regex.scan(~r/\{tool:([\w.-]+)\}/, word), uniq: true, do: tool
     %{cores: n["cores"], ram_mb: n["ram_mb"], gpu: n["gpu"] == true, tools: tools}
   end
 

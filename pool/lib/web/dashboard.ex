@@ -199,6 +199,7 @@ defmodule Pool.Web.Dashboard do
     case t do
       %{paused: true} -> "Paused"
       %{status: :running, stage: :files} -> "Getting the files"
+      %{status: :running, stage: :preparing} -> "Preparing on #{host(v, t.node)}"
       %{status: :running} -> "Running on #{host(v, t.node)}"
       %{status: :queued} -> "Waiting"
       %{status: :done} -> "Done"

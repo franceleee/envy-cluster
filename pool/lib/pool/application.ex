@@ -19,6 +19,7 @@ defmodule Pool.Application do
     worker = [
       {Task.Supervisor, name: Pool.Tasks},
       Pool.Files,
+      Pool.Lock,
       {DynamicSupervisor, name: Pool.Jobs, strategy: :one_for_one, max_restarts: 1000},
       Pool.Load
     ]

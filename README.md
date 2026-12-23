@@ -29,6 +29,8 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 Hand in work, and the pool picks the laptop for each piece. Open **Envy Pool** from the desktop of `HP-ENVY` to see who does what, or use the command line:
 
 - `.\pool.ps1 shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, split over the PCs and put together in `scratch\all23.png`.
+- `.\pool.ps1 check -SourceDir E:\dev\ai_clones\Phloem`: compiles Phloem on both PCs, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder.
+- `.\pool.ps1 build -SourceDir E:\dev\ai_clones\Phloem`: compiles Phloem on the PC with the most room and puts `phloem_gdext.dll` in that folder's `target\debug`. Inside a Phloem folder, `-SourceDir` is not needed.
 - `.\pool.ps1`: who is there and what is running.
 - `.\pool.ps1 off worker` / `on worker`: stop or resume giving a PC jobs.
 - `.\pool.ps1 cancel 12`, `.\pool.ps1 stop`
@@ -44,7 +46,7 @@ Hand in work, and the pool picks the laptop for each piece. Open **Envy Pool** f
 
 1.5 GB of memory always stays free. The pool's own load does not count as use. A job that stays paused for a minute starts again on another PC, if one has room.
 
-**When something breaks:** the tasks of a PC that drops out go back in the queue: at once if its program crashes or the connection closes, after about 15 seconds if it goes silent, as in sleep. If the service on `HP-ENVY` stops, the queue is still on disk, and it goes on after a restart. A task that fails is tried once more, on the other PC if possible.
+**When something breaks:** the tasks of a PC that drops out go back in the queue: at once if its program crashes or the connection closes, after about 15 seconds if it goes silent, as in sleep. If the service on `HP-ENVY` stops, the queue is still on disk, and it goes on after a restart. A task that fails is tried once more, on the other PC if possible. `check` says so when a test passed only on the second try. It also names the folder with the full output of what failed.
 
 **Is it faster?** Measured on 2026-12-23, against `tools\shots.ps1` on `HP-ENVY` alone:
 
@@ -53,6 +55,14 @@ Hand in work, and the pool picks the laptop for each piece. Open **Envy Pool** f
 | 28 | 4.7 s | 4 to 5 s |
 | 280 | 35.7 s | 19 to 21 s |
 
+All Phloem checks after a small change in its code (97 Rust tests, 4 Godot checks), against `tools\check.ps1`:
+
+| One PC, all of it busy | Pool, half of `HP-ENVY` free |
+|---|---|
+| 145 s | 98 s |
+
+The first check on a PC, or one after a long time, compiles everything and takes minutes longer. The slowest test alone takes about a minute, so more PCs will not make it much faster.
+
 So it pays for large batches. A task has to take much longer than starting its program, which is why a task here makes 20 shots.
 
 **A new kind of task** is a file in `pool/tasks`, see `godot-shots.json`:
@@ -60,9 +70,17 @@ So it pays for large batches. A task has to take much longer than starting its p
 - `run`: the program and its arguments. `{files}` is that copy, `{out}` the folder whose contents are sent back, `{items}` or `{item}` what to do, `{tool:godot}` a program from `cluster.json`, other names come from `params`.
 - `needs`: `cores` (threads), `ram_mb` and `gpu`. `per_task`: items per task. `timeout_s`: time paused does not count.
 - `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway.
+- `prepare`: a command that runs once per PC before the first task, such as compiling, see `phloem-tests.json`. It gets the folder `{cache}`, which stays for the next batch. Batches with other files wait until the ones using it are done. If it fails, the batch fails without trying it again for every task.
+- `env`: variables for the programs. What only one PC needs, such as where its Rust is, goes under `tools` and `env` of that PC in `cluster.json`.
 - `finish` and `result`: the command that puts everything together on `HP-ENVY`, and where the result goes.
 
-Then run `.\pool\install.ps1` to install it. `pool.ps1` only has a command for `shots` so far.
+Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1` to install it, and add a command to `pool.ps1`.
+
+**How the Phloem checks work**
+- Each PC compiles for itself, because the test programs only work in the folder they were compiled in. That is always the same folder, `data\cache\phloem\project`: compiling after a small change takes seconds there, in a new folder a minute. It takes about 2.5 GB per PC.
+- The tests are split into 24 shares. The ones that were slow last time (`data\phloem-slow-tests.txt`) start first. At the end the pool compares the list of all tests with what really ran, so a forgotten test fails the batch.
+- Every Godot check gets its own `saves` folder. In a shared one `verify_setup` fails now and then, because `verify_game` saves a test game just when the other looks whether nothing was saved.
+- `HP-ENVY` compiles with the GNU version of Rust and the worker with Microsoft's, so a test that depends on one of them shows up. A build can come from either, the game loads both.
 
 **How it works**
 - `pool/lib` is one Elixir program on both PCs. `HP-ENVY` also has the queue, the dashboard and the connections (`link.ex`).

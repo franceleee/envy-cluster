@@ -1,6 +1,7 @@
 defmodule Pool.Job do
   @moduledoc """
   One try of one task, on the PC it was given to: get the files, run the program, send the results back.
+  Some types first prepare the files, such as compiling them. The first job of a batch does that, once per PC, the others wait.
   It belongs to the coordinator's queue. If that goes away, the job stops: the task will be handed out again.
   """
   use GenServer, restart: :temporary
@@ -14,7 +15,8 @@ defmodule Pool.Job do
     out = Pool.Config.data(["out", spec.key])
     me = self()
     work = spawn_link(fn -> send(me, {:files, Pool.Files.ensure(spec.snapshot, node(spec.queue))}) end)
-    {:ok, %{spec: spec, out: out, work: work, port: nil, log: [], code: nil, paused: false, ran: 0, began: nil, bad: nil}}
+    none = %{port: nil, step: nil, vars: nil, copy: nil, log: [], code: nil, paused: false, ran: 0, began: nil, bad: nil}
+    {:ok, Map.merge(none, %{spec: spec, out: out, work: work})}
   end
 
   @impl true
@@ -24,16 +26,39 @@ defmodule Pool.Job do
     File.rm_rf!(s.out)
     File.mkdir_p!(s.out)
     tools = for {k, v} <- Pool.Config.tools(), into: %{}, do: {"tool:" <> k, v}
-    vars = s.spec.vars |> Map.merge(tools) |> Map.merge(%{"files" => dir, "out" => s.out, "helper" => Pool.Config.helper()})
-    args = ["run", "--" | Pool.Type.fill(s.spec.run, vars)]
+    own = %{"files" => dir, "out" => s.out, "helper" => Pool.Config.helper(), "tasks" => Pool.Config.home("tasks")}
+    s = %{s | vars: s.spec.vars |> Map.merge(tools) |> Map.merge(own)}
 
-    port =
-      Port.open({:spawn_executable, Pool.Config.helper()}, [:binary, :exit_status, :hide, {:line, 4096}, args: args, cd: dir])
+    case s.spec.prepare do
+      nil ->
+        {:noreply, run(s)}
 
-    if s.paused, do: Port.command(port, "pause\n")
-    Process.send_after(self(), :second, 1000)
-    tell(s, :running)
-    {:noreply, %{s | port: port, began: now()}}
+      %{"cache" => cache} ->
+        tell(s, :preparing)
+        # Compiling in the same folder every time takes seconds, in a new one a minute. So the copies take turns.
+        Pool.Lock.take(cache, Path.basename(dir))
+        {:noreply, %{s | copy: Path.basename(dir), vars: Map.put(s.vars, "cache", Pool.Config.data(["cache", cache]))}}
+    end
+  end
+
+  def handle_info({:cache, :ready}, s), do: {:noreply, run(s)}
+
+  def handle_info({:cache, :prepare}, s) do
+    this = "#{s.spec.batch} #{s.copy}"
+
+    cond do
+      File.read(cache(s, "ready")) == {:ok, s.copy} ->
+        {:noreply, prepared(s)}
+
+      # Trying the same again for every task of the batch would only take long.
+      why = earlier_failure(cache(s, "failed"), this) ->
+        finish(s, {:failed, why})
+
+      true ->
+        File.mkdir_p!(s.vars["cache"])
+        File.rm(cache(s, "ready"))
+        {:noreply, start(s, :prepare, s.spec.prepare["run"])}
+    end
   end
 
   def handle_info({port, {:data, {_, "O " <> text}}}, %{port: port} = s) do
@@ -42,6 +67,23 @@ defmodule Pool.Job do
   end
 
   def handle_info({port, {:data, {_, "X " <> code}}}, %{port: port} = s), do: {:noreply, %{s | code: String.to_integer(code)}}
+
+  def handle_info({port, {:exit_status, _}}, %{port: port, step: :prepare} = s) do
+    s = %{s | port: nil}
+
+    case s.code do
+      0 ->
+        {:noreply, prepared(s)}
+
+      nil ->
+        finish(s, {:failed, "the helper was stopped"})
+
+      code ->
+        why = "preparing failed (#{code})" <> last_words(s.log)
+        File.write!(cache(s, "failed"), "#{s.spec.batch} #{s.copy}\n#{why}")
+        finish(s, {:failed, why})
+    end
+  end
 
   def handle_info({port, {:exit_status, _}}, %{port: port} = s) do
     s = %{s | port: nil}
@@ -56,34 +98,30 @@ defmodule Pool.Job do
         finish(s, {:failed, "it made no " <> Enum.join(missing, ", ") <> last_words(s.log)})
 
       0 ->
-        me = self()
         took = (now() - s.began) / 1000
-
-        work =
-          spawn_link(fn ->
-            send(me, {:sent, Pool.Files.send_results(s.out, s.spec.key, node(s.spec.queue)), took})
-          end)
-
-        {:noreply, %{s | work: work}}
+        {:noreply, send_back(s, &{:done, &1, took})}
 
       nil ->
         finish(s, {:failed, "the helper was stopped"})
 
       code ->
-        finish(s, {:failed, "exit code #{code}" <> last_words(s.log)})
+        # What it wrote may say why.
+        why = "exit code #{code}" <> last_words(s.log)
+        {:noreply, send_back(s, &{:failed, why, &1})}
     end
   end
 
-  def handle_info({:sent, files, took}, s), do: finish(s, {:done, files, took})
+  def handle_info({:sent, result}, s), do: finish(s, result)
 
   # Time spent paused does not count.
-  def handle_info(:second, %{port: port} = s) when port != nil do
+  def handle_info({:second, port}, %{port: port} = s) do
     s = if s.paused, do: s, else: %{s | ran: s.ran + 1}
+    limit = if s.step == :prepare, do: s.spec.prepare["timeout_s"] || 1800, else: s.spec.timeout
 
-    if s.ran > s.spec.timeout do
-      finish(s, {:failed, "stopped after #{s.spec.timeout} seconds"})
+    if s.ran > limit do
+      finish(s, {:failed, "stopped after #{limit} seconds"})
     else
-      Process.send_after(self(), :second, 1000)
+      Process.send_after(self(), {:second, port}, 1000)
       {:noreply, s}
     end
   end
@@ -108,6 +146,45 @@ defmodule Pool.Job do
     # Closing the port makes pool-helper kill the program and everything it started.
     if s.port && Port.info(s.port), do: Port.close(s.port)
     remove(s.out, 10)
+  end
+
+  defp cache(s, name), do: Path.join(s.vars["cache"], name)
+
+  defp earlier_failure(file, this) do
+    with {:ok, text} <- File.read(file), [^this, why] <- String.split(text, "\n", parts: 2), do: why, else: (_ -> nil)
+  end
+
+  defp prepared(s) do
+    File.write!(cache(s, "ready"), s.copy)
+    Pool.Lock.ready(s.spec.prepare["cache"])
+    run(s)
+  end
+
+  defp run(s) do
+    s = start(s, :run, s.spec.run)
+    tell(s, :running)
+    %{s | began: now()}
+  end
+
+  defp start(s, step, words) do
+    env =
+      for {k, v} <- Map.merge(Pool.Config.get().env, s.spec.env) do
+        [v] = Pool.Type.fill([v], s.vars)
+        {to_charlist(k), to_charlist(v)}
+      end
+
+    args = ["run", "--" | Pool.Type.fill(words, s.vars)]
+    options = [:binary, :exit_status, :hide, {:line, 4096}, args: args, cd: s.vars["files"], env: env]
+    port = Port.open({:spawn_executable, Pool.Config.helper()}, options)
+    if s.paused, do: Port.command(port, "pause\n")
+    Process.send_after(self(), {:second, port}, 1000)
+    %{s | port: port, step: step, code: nil, log: [], bad: nil, ran: 0}
+  end
+
+  defp send_back(s, result) do
+    me = self()
+    to = node(s.spec.queue)
+    %{s | work: spawn_link(fn -> send(me, {:sent, result.(Pool.Files.send_results(s.out, s.spec.key, to))}) end)}
   end
 
   defp remove(dir, tries) do

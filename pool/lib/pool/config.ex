@@ -24,6 +24,8 @@ defmodule Pool.Config do
            cpu: n["cpu"],
            port: p["port"],
            gpu_slots: p["gpu_slots"] || 0,
+           tools: p["tools"] || %{},
+           env: p["env"] || %{},
            online: n["status"] == "online"
          }}
       end
@@ -34,7 +36,8 @@ defmodule Pool.Config do
       me: me,
       main: json["pool"]["main"],
       web_port: json["pool"]["web_port"],
-      tools: json["pool"]["tools"],
+      tools: Map.merge(json["pool"]["tools"], nodes[me].tools),
+      env: nodes[me].env,
       nodes: nodes,
       home: home
     }

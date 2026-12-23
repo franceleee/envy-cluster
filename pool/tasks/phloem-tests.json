@@ -1,0 +1,13 @@
+{
+  "name": "phloem-tests",
+  "about": "Phloem's Rust tests. An item is a share of them, such as 'Tests 3 of 24', because which tests there are is only known after compiling. The end checks that every test ran.",
+  "params": { "slow": "none" },
+  "files": ["Cargo.toml", "Cargo.lock", "crates/**", "frameworks/**", "plants/**", "reference/**", "environments/**", "test_setups/**", "godot_demo/**", "cache/prices.json"],
+  "prepare": {"cache": "phloem", "timeout_s": 1800, "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-prepare.ps1", "-Files", "{files}", "-Cache", "{cache}", "-Cargo", "{tool:cargo}", "-Godot", "{tool:godot}", "-Threads", "{threads}"]},
+  "env": {"RUST_TEST_THREADS": "2"},
+  "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-test.ps1", "-Cache", "{cache}", "-Out", "{out}", "-Share", "{item}", "-Slow", "{slow}"],
+  "needs": {"cores": 2, "ram_mb": 1500},
+  "timeout_s": 900,
+  "expect": ["ran.txt", "all.txt"],
+  "finish": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-all-ran.ps1", "-SlowFile", "{data}/phloem-slow-tests.txt", "{outputs}"]
+}

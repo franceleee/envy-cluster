@@ -47,12 +47,44 @@ defmodule Pool.Files do
     data
   end
 
-  def write_part(where, rel, from, data) do
+  def write_result(where, rel, data) do
+    File.write!(result(where, rel), data)
+  end
+
+  @doc """
+  Gets a large result from the PC that made it. The file stays open until all is there:
+  the virus scanner reads the whole file every time it is closed, so closing it after every part takes minutes.
+  """
+  def pull_result(where, rel, path, pc) do
+    {:ok, f} = :file.open(result(where, rel), [:write, :raw, :binary])
+
+    Stream.iterate(0, &(&1 + @part))
+    |> Enum.find(fn from ->
+      data = :erpc.call(pc, __MODULE__, :read_file, [path, from], 60_000)
+      :ok = :file.write(f, data)
+      byte_size(data) < @part
+    end)
+
+    :file.close(f)
+  end
+
+  def read_file(path, from) do
+    {:ok, f} = :file.open(path, [:read, :raw, :binary])
+    data = :file.pread(f, from, @part)
+    :file.close(f)
+
+    case data do
+      {:ok, data} -> data
+      :eof -> ""
+    end
+  end
+
+  def copy_result(where, rel, path), do: File.cp!(path, result(where, rel))
+
+  defp result(where, rel) do
     path = Path.join(Pool.Config.data(["results", where]), safe!(rel))
     File.mkdir_p!(Path.dirname(path))
-    {:ok, f} = :file.open(path, [:read, :write, :raw, :binary])
-    :ok = :file.pwrite(f, from, data)
-    :file.close(f)
+    path
   end
 
   # ---- on the PC that runs the job ----
@@ -66,15 +98,13 @@ defmodule Pool.Files do
   def send_results(dir, where, to) do
     for path <- Path.wildcard(Path.join(dir, "**"), match_dot: true), File.regular?(path) do
       rel = Path.relative_to(path, dir)
-      size = File.stat!(path).size
-      {:ok, f} = :file.open(path, [:read, :raw, :binary])
 
-      for from <- Range.new(0, max(size - 1, 0), @part) do
-        data = if size == 0, do: "", else: f |> :file.pread(from, @part) |> elem(1)
-        :ok = :erpc.call(to, __MODULE__, :write_part, [where, rel, from, data], 60_000)
+      cond do
+        to == node() -> copy_result(where, rel, path)
+        File.stat!(path).size < @part -> :ok = :erpc.call(to, __MODULE__, :write_result, [where, rel, File.read!(path)], 60_000)
+        true -> :ok = :erpc.call(to, __MODULE__, :pull_result, [where, rel, path, node()], :infinity)
       end
 
-      :file.close(f)
       rel
     end
   end

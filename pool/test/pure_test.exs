@@ -99,6 +99,26 @@ defmodule Pool.PureTest do
     end
   end
 
+  test "a PC can have its own programs and environment" do
+    json = %{
+      "pool" => %{"main" => "a", "web_port" => 1, "tools" => %{"x" => "all", "y" => "all"}},
+      "nodes" => [
+        %{"alias" => "a", "pool" => %{"port" => 1, "tools" => %{"y" => "own"}, "env" => %{"E" => "1"}}},
+        %{"alias" => "b", "pool" => %{"port" => 2}}
+      ]
+    }
+
+    assert %{tools: %{"x" => "all", "y" => "own"}, env: %{"E" => "1"}} = Pool.Config.parse(json, "a", "h")
+    assert %{tools: %{"y" => "all"}, env: %{}} = Pool.Config.parse(json, "b", "h")
+  end
+
+  test "programs for preparing count as needed" do
+    type = %{"name" => "t", "files" => [], "run" => ["{tool:a}"], "needs" => %{"cores" => 1, "ram_mb" => 1}}
+    prepared = Map.put(type, "prepare", %{"cache" => "c", "run" => ["{tool:b}", "{tool:a}"]})
+    assert Type.needs(Type.check!(prepared)).tools |> Enum.sort() == ["a", "b"]
+    assert_raise ArgumentError, fn -> Type.check!(Map.put(type, "prepare", %{"run" => ["x"]})) end
+  end
+
   test "a load line is read" do
     Load.keys()
     assert %{cpu: 12, idle: 30} = Load.parse("cpu=12 idle=30")

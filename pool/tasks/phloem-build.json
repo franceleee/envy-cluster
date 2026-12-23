@@ -1,0 +1,12 @@
+{
+  "name": "phloem-build",
+  "about": "Compiles Phloem on one PC and puts the library in the project, where the game looks for it.",
+  "files": ["Cargo.toml", "Cargo.lock", "crates/**", "frameworks/**", "plants/**", "reference/**", "environments/**", "test_setups/**", "godot_demo/**", "cache/prices.json"],
+  "prepare": {"cache": "phloem", "timeout_s": 1800, "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-prepare.ps1", "-Files", "{files}", "-Cache", "{cache}", "-Cargo", "{tool:cargo}", "-Godot", "{tool:godot}", "-Threads", "{threads}"]},
+  "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-place.ps1", "-Library", "{cache}/target/debug/phloem_gdext.dll", "-To", "{out}/phloem_gdext.dll"],
+  "needs": {"cores": 4, "ram_mb": 2000},
+  "timeout_s": 60,
+  "expect": ["phloem_gdext.dll"],
+  "finish": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-place.ps1", "-Library", "{outputs}", "-To", "{result}"],
+  "result": "{project}/target/debug/phloem_gdext.dll"
+}

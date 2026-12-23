@@ -67,7 +67,7 @@ static class PoolHelper
 
     static int Run(string[] command)
     {
-        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        IntPtr job = CreateJobObject(IntPtr.Zero, JobName(Process.GetCurrentProcess().Id));
         if (job == IntPtr.Zero) throw new Win32Exception();
         var limit = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
         limit.Basic.LimitFlags = 0x2000 | 0x20;           // kill everything when this helper ends; fixed priority
@@ -269,9 +269,19 @@ static class PoolHelper
             SystemTimes(out idle1, out all1);
             var own1 = new Dictionary<int, ulong>();
             ulong own = 0;
+            // A job counts as a whole, also what ended meanwhile: compiling is many short programs.
+            var inJobs = new HashSet<int>();
+            var jobs = new Dictionary<int, ulong>();
             foreach (int id in pool)
             {
-                ulong t = ProcessTime(id), before;
+                ulong t = JobTime(id, inJobs);
+                if (t > 0) jobs[-id] = t;
+            }
+            foreach (int id in pool) if (!inJobs.Contains(id)) jobs[id] = ProcessTime(id);
+            foreach (var j in jobs)
+            {
+                int id = j.Key;
+                ulong t = j.Value, before;
                 own1[id] = t;
                 own0.TryGetValue(id, out before);
                 if (t > before) own += t - before;
@@ -301,7 +311,29 @@ static class PoolHelper
         }
     }
 
-    // Everything that was started by a pool-helper: the jobs, not the pool service itself.
+    // Windows' virus scanner and search index. They get busy because of the files that jobs make, and nobody waits for them.
+    static readonly HashSet<string> Aside = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        { "MsMpEng.exe", "SearchIndexer.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe" };
+
+    static string JobName(int helper) { return "EnvyPool-" + helper; }
+
+    // The processor time of the job that this helper runs, 0 if it runs none. Adds the processes in it to the list.
+    // Never keeps the job open: Windows ends the job when the helper is gone, but only if nobody else has it open.
+    static ulong JobTime(int helper, HashSet<int> members)
+    {
+        IntPtr job = OpenJobObject(4, false, JobName(helper));
+        if (job == IntPtr.Zero) return 0;
+        const int size = 48;
+        IntPtr mem = Marshal.AllocHGlobal(size);
+        try
+        {
+            foreach (int id in JobProcesses(job)) members.Add(id);
+            return QueryInformationJobObject(job, 1, mem, size, IntPtr.Zero) ? (ulong)(Marshal.ReadInt64(mem, 0) + Marshal.ReadInt64(mem, 8)) : 0;
+        }
+        finally { Marshal.FreeHGlobal(mem); CloseHandle(job); }
+    }
+
+    // Everything that was started by a pool-helper: the jobs, not the pool service itself. And what does not count as use.
     static HashSet<int> PoolProcesses()
     {
         var parents = new Dictionary<int, int>();
@@ -312,7 +344,7 @@ static class PoolHelper
         for (bool more = Process32First(snap, ref e); more; more = Process32Next(snap, ref e))
         {
             parents[e.Id] = e.Parent;
-            if (string.Equals(e.Name, "pool-helper.exe", StringComparison.OrdinalIgnoreCase)) found.Add(e.Id);
+            if (string.Equals(e.Name, "pool-helper.exe", StringComparison.OrdinalIgnoreCase) || Aside.Contains(e.Name)) found.Add(e.Id);
         }
         CloseHandle(snap);
         for (bool grew = true; grew; )
@@ -431,6 +463,7 @@ static class PoolHelper
     }
 
     [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr security, string name);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
     [DllImport("kernel32", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int what, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int size);
     [DllImport("kernel32", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int what, IntPtr info, int size, IntPtr used);
     [DllImport("kernel32", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);

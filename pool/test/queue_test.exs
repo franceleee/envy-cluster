@@ -30,7 +30,7 @@ defmodule Pool.QueueTest do
     )
 
     nodes = Map.new(["a", "b"], &{&1, %{name: &1, hostname: &1, cpu: "", port: 1, gpu_slots: 0, online: true}})
-    Pool.Config.put(%{me: "a", main: "a", web_port: 0, tools: %{}, nodes: nodes, home: dir})
+    Pool.Config.put(%{me: "a", main: "a", web_port: 0, tools: %{}, env: %{}, nodes: nodes, home: dir})
     on_exit(fn -> File.rm_rf!(dir) end)
     %{dir: dir, project: project, q: start(dir)}
   end
@@ -101,6 +101,59 @@ defmodule Pool.QueueTest do
     send(c.q, {:job, spec.key, {:failed, "exit code 1"}})
     assert %{status: :failed, error: error} = settled(c.q)
     assert error =~ "exit code 1"
+  end
+
+  test "a failure on one PC only is remembered, and what the last try left is kept", c do
+    order = order(c, ["1", "2"])
+    report(c.q, "a")
+    report(c.q, "b")
+    {:ok, _} = Queue.submit(order, c.q)
+    [{_, one}, {_, two}] = given(2)
+    send(c.q, {:job, one.key, {:failed, "no", ["log.txt"]}})
+    [{other, again}] = given(1)
+    done(c.q, again)
+    done(c.q, two)
+    b = settled(c.q)
+    assert b.status == :done
+
+    assert [%{status: :done, node: ^other, earlier: earlier, log: nil}, %{earlier: nil}] =
+             Enum.sort_by(b.tasks, & &1.item) |> Enum.map(&Map.put_new(&1, :earlier, nil))
+
+    assert earlier =~ ": no"
+
+    {:ok, _} = Queue.submit(order(c, ["3"]), c.q)
+    for _ <- 1..2, do: send(c.q, {:job, elem(hd(given(1)), 1).key, {:failed, "no", ["log.txt"]}})
+    assert %{status: :failed, tasks: [%{log: log}]} = settled(c.q)
+    assert log =~ "results/2-0-2"
+  end
+
+  test "a task that waits for a PC to prepare goes to one that is ready", c do
+    report(c.q, "a", %{cores: 2})
+    report(c.q, "b", %{cores: 2})
+    {:ok, _} = Queue.submit(order(c, ["1", "2"]), c.q)
+    [{fast, one}, {slow, two}] = given(2)
+    for x <- [one, two], do: send(c.q, {:job, x.key, :preparing})
+    refute_receive {:given, _, _}, 700
+    send(c.q, {:job, one.key, :running})
+    done(c.q, one)
+    assert fast != slow
+    assert_receive {:given, ^fast, again}, 2000
+    done(c.q, again)
+    assert settled(c.q).status == :done
+  end
+
+  test "what an earlier batch prepared does not make a waiting task move", c do
+    report(c.q, "a", %{cores: 2})
+    report(c.q, "b", %{cores: 2})
+    {:ok, _} = Queue.submit(order(c, ["1", "2"]), c.q)
+    for {_, spec} <- given(2), do: done(c.q, spec)
+    assert settled(c.q).status == :done
+    {:ok, _} = Queue.submit(order(c, ["3"]), c.q)
+    [{_, spec}] = given(1)
+    send(c.q, {:job, spec.key, :preparing})
+    refute_receive {:given, _, _}, 1300
+    done(c.q, spec)
+    assert settled(c.q).status == :done
   end
 
   test "a busy PC gets nothing and its jobs are paused, then go on", c do
@@ -199,5 +252,13 @@ defmodule Pool.QueueTest do
     assert Pool.Files.send_results(dir, "1-1-1", node()) |> Enum.sort() == ["sub/big.bin", "sub/empty"]
     assert File.read!(Path.join(c.dir, "data/results/1-1-1/sub/big.bin")) == big
     assert_raise RuntimeError, fn -> Pool.Files.safe!("../x") end
+
+    # From another PC, large files come in parts.
+    for size <- [0, 1000, 512 * 1024, 1_300_000] do
+      data = :crypto.strong_rand_bytes(size)
+      File.write!(Path.join(dir, "from.bin"), data)
+      Pool.Files.pull_result("1-1-2", "to.bin", Path.join(dir, "from.bin"), node())
+      assert File.read!(Path.join(Pool.Config.data(["results", "1-1-2"]), "to.bin")) == data
+    end
   end
 end
