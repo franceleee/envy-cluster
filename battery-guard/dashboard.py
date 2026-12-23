@@ -61,6 +61,13 @@ DASHBOARD_HTML = r"""<!doctype html>
   svg { width: 100%; height: 220px; display: block; }
   .msg { font-size: 13px; color: var(--green); min-height: 1.2em; }
   .err { color: var(--red); }
+  .tip { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; margin-left: 5px; border-radius: 50%; background: #21262d; border: 1px solid var(--line); color: var(--soft); font-size: 11px; font-weight: 700; cursor: help; vertical-align: middle; user-select: none; }
+  .tip:hover, .tip.open { color: var(--blue); border-color: var(--blue); }
+  .tip .tip-box { display: none; position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: 260px; padding: 8px 10px; border-radius: 8px; background: #1f242d; border: 1px solid var(--blue); color: var(--ink); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; z-index: 50; box-shadow: 0 8px 24px rgba(0,0,0,.45); white-space: normal; }
+  .tip:hover .tip-box, .tip.open .tip-box { display: block; }
+  .stat-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; align-items: center; }
+  .stat-chip { display: inline-flex; align-items: center; gap: 2px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--soft); }
+  .stat-chip b { color: var(--ink); font-weight: 600; margin-right: 2px; }
 </style>
 </head>
 <body>
@@ -68,7 +75,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <header>
     <div>
       <h1>Battery Guard <span id="host" class="soft"></span></h1>
-      <div class="soft" id="subtitle">Loading telemetry...</div>
+      <div class="stat-bar" id="subtitle">Loading telemetry...</div>
     </div>
     <div class="row">
       <button onclick="refresh()">Refresh</button>
@@ -89,22 +96,22 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <div class="grid">
     <div class="card">
-      <div class="soft">Battery Charge (Real mWh)</div>
+      <div class="soft">Battery Charge (Real mWh) <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
       <div class="kpi" id="k-pct">--</div>
       <div class="soft" id="k-mwh">--</div>
     </div>
     <div class="card">
-      <div class="soft">Pack Health (vs. HP Design)</div>
+      <div class="soft">Pack Health (vs. HP Design) <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current full capacity divided by the 51,000 mWh factory design capacity. <b>EFC</b> (Equivalent Full Cycles) counts total energy moved — e.g., ten 10% shallow cycles = 1.0 EFC.</span></span></div>
       <div class="kpi" id="k-health">--</div>
       <div class="soft" id="k-cycles">--</div>
     </div>
     <div class="card">
-      <div class="soft">Smart Plug &amp; Power</div>
+      <div class="soft">Smart Plug &amp; Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>WP6 &amp; Voltage (mV):</b> Local LAN state of your GHome WP6 plug. Lower pack voltage (~11,400–12,000 mV in the 45–55% band) is much gentler on lithium-ion cells than ~13,100 mV at 100%. While OFF, a 30-min hardware countdown auto-turns AC back ON if the laptop freezes.</span></span></div>
       <div class="kpi" id="k-plug">--</div>
       <div class="soft" id="k-volt">--</div>
     </div>
     <div class="card">
-      <div class="soft">Cycle Efficiency Estimate</div>
+      <div class="soft">Cycle Efficiency Estimate <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Shallow-Cycle Wear Estimate:</b> Mid-band shallow cycles (45%–55%) cause roughly 70% less wear per EFC than full 0%–100% cycles and avoid 100% high-voltage swelling. Shows projected health after +100 and +300 more EFC.</span></span></div>
       <div class="kpi" id="k-eff">--</div>
       <div class="soft" id="k-proj">--</div>
     </div>
@@ -120,14 +127,14 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <div class="two">
     <div class="card">
-      <h2>Charge Band &amp; Calibration</h2>
+      <h2>Charge Band &amp; Calibration <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Target Band:</b> Plug turns OFF at High % and back ON at Low %. Saving hot-reloads immediately without restarting the background service.</span></span></h2>
       <div class="row" style="margin-bottom:12px">
         <label class="soft">Low % <input id="in-low" type="number" min="25" max="95" step="1" /></label>
         <label class="soft">High % <input id="in-high" type="number" min="30" max="100" step="1" /></label>
         <button class="primary" onclick="saveBand()">Save Band (Hot-Reload)</button>
       </div>
       <div class="row" style="margin-bottom:10px">
-        <label class="soft">Calibrate Floor % <input id="in-floor" type="number" min="0" max="20" step="1" value="5" /></label>
+        <label class="soft">Calibrate Floor % <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Calibrate Floor %:</b> How low to drain before auto-charging to 100% (+15 min settle) so the battery's BMS chip re-learns true full capacity. 5% is safest so Windows doesn't hard-cut power.</span></span> <input id="in-floor" type="number" min="0" max="20" step="1" value="5" /></label>
         <button class="warn" onclick="startCal()">Start Full Calibration (Floor &rarr; 100% &rarr; Auto)</button>
       </div>
       <div class="soft" id="cal-help">Discharges to the floor %, then automatically turns WP6 ON to 100% (+15 min settle) to recalibrate FullChargeCapacity, then returns to auto mode.</div>
@@ -135,7 +142,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
 
     <div class="card">
-      <h2>Paste HP Battery Check Snapshot</h2>
+      <h2>Paste HP Battery Check Snapshot <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>HP Battery Check &amp; BMS:</b> Paste the report from HP Support Assistant anytime to log pack Temperature (°C), hardware Cycle Count, Current (mA: negative = discharging, positive = charging), and Full Charge Capacity so we can cross-check our tracked EFC against HP's BMS chip.</span></span></h2>
       <textarea id="hp-text" placeholder="Paste your HP Battery Check text here (Cycle count, Temperature, Current, Full Charge Capacity...)"></textarea>
       <div class="row" style="margin-top:8px;justify-content:space-between">
         <span class="soft" id="empirical-note"></span>
@@ -164,6 +171,19 @@ DASHBOARD_HTML = r"""<!doctype html>
 </main>
 <script>
 let bandLoaded = false;
+
+function toggleTip(ev, el) {
+  ev.stopPropagation();
+  const wasOpen = el.classList.contains('open');
+  document.querySelectorAll('.tip.open').forEach(t => t.classList.remove('open'));
+  if (!wasOpen) el.classList.add('open');
+}
+document.addEventListener('click', () => {
+  document.querySelectorAll('.tip.open').forEach(t => t.classList.remove('open'));
+});
+function tipHtml(text) {
+  return `<span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box">${text}</span></span>`;
+}
 
 async function post(url, body) {
   const msg = document.getElementById('action-msg');
@@ -246,7 +266,13 @@ async function refresh() {
   const m = d.metrics || {};
 
   document.getElementById('host').textContent = hb.host ? `(${hb.host})` : '';
-  document.getElementById('subtitle').textContent = `Band ${m.band.low_pct}%–${m.band.high_pct}% · ${m.samples_total} samples (${m.span_days}d) · ${m.toggles_24h} toggles/24h · ${m.efc_per_day} EFC/day · CPU override ${m.workload_override_pct_24h}% of 24h`;
+  document.getElementById('subtitle').innerHTML = [
+    `<span class="stat-chip"><b>${m.band.low_pct}%–${m.band.high_pct}%</b> band${tipHtml('<b>Charge Band:</b> Plug turns OFF at High % and ON at Low % during idle/light use.')}</span>`,
+    `<span class="stat-chip"><b>${m.toggles_24h}</b> toggles/24h${tipHtml('<b>Toggles / 24h:</b> How many times the WP6 relay switched ON or OFF in the last 24 hours.')}</span>`,
+    `<span class="stat-chip"><b>${m.efc_per_day}</b> EFC/day${tipHtml('<b>EFC / day:</b> Equivalent Full Cycles per day (total mWh discharged divided by FullChargeCapacity). Ten 10% shallow cycles = 1.0 EFC.')}</span>`,
+    `<span class="stat-chip"><b>${m.workload_override_pct_24h}%</b> CPU override${tipHtml('<b>CPU Override:</b> % of the last 24h where sustained CPU >= 55% (for 10s) kept the WP6 forced ON so builds run at full wall power.')}</span>`,
+    `<span class="stat-chip"><b>${m.samples_total}</b> samples (${m.span_days}d)</span>`
+  ].join('');
 
   document.getElementById('k-pct').textContent = t.effective_pct != null ? `${t.effective_pct.toFixed(1)}%` : '--';
   document.getElementById('k-mwh').textContent = t.remaining_mwh ? `${t.remaining_mwh.toLocaleString()} / ${t.full_charge_mwh.toLocaleString()} mWh (OS ${t.os_pct ?? '?'}%)` : 'Waiting for sample';
