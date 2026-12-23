@@ -24,10 +24,13 @@ Lightweight local-LAN background controller for **GHome WP6** (Tuya / Smart Life
    ```
    (On the sibling laptop, run `.\install-task.ps1 -Watchdog` to enable the LAN failsafe watchdog.)
 
-## Manual Overrides & Live Settings
+## Manual Overrides, Dashboard & Calibration
 ```powershell
-.\status.ps1                           # live battery, CPU, band, and WP6 state
+.\status.ps1                           # live battery, health, efficiency, and WP6 state
+.\status.ps1 -Dashboard                # open live web dashboard (http://127.0.0.1:4757/)
 .\status.ps1 -Low 45 -High 55          # change charge band live (hot-reloads automatically)
 .\status.ps1 -Action on -Minutes 120   # force AC ON for 2 hours (e.g. before travel)
+.\status.ps1 -Action off               # force WP6 OFF manually (down to 5% safety floor)
+.\status.ps1 -Action calibrate -Floor 5 # guided calibration: discharge to 5% -> 100% + 15m settle -> auto
 .\status.ps1 -Action auto              # return to auto mode
 ```

@@ -11,11 +11,23 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from dashboard import start_dashboard_server
 from plug import PlugConfig, TuyaPlug
 from telemetry import BatteryTelemetry, CpuLoadSampler, read_battery_local, read_battery_ssh
+from tracker import (
+    append_history,
+    backfill_history_from_log,
+    compute_metrics,
+    load_calibration_state,
+    record_completed_calibration,
+    save_calibration_state,
+    save_hp_check,
+    start_calibration,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.local.json"
@@ -114,6 +126,53 @@ def update_workload_state(
     return state.workload_override
 
 
+def evaluate_calibration(
+    cal_state: dict[str, Any],
+    telemetry: BatteryTelemetry,
+    now: float,
+    settle_seconds: int = 900,
+) -> tuple[Optional[Decision], Optional[dict[str, Any]], bool]:
+    """Advance guided calibration state machine. Returns (decision, updated_state, completed)."""
+    pct = telemetry.effective_pct
+    if pct is None:
+        return Decision("ON", "calibration_telemetry_failsafe", emergency=True), cal_state, False
+
+    if cal_state.get("min_pct_reached") is None or pct < cal_state["min_pct_reached"]:
+        cal_state["min_pct_reached"] = pct
+    if telemetry.voltage_mv is not None:
+        if cal_state.get("min_voltage_mv") is None or telemetry.voltage_mv < cal_state["min_voltage_mv"]:
+            cal_state["min_voltage_mv"] = telemetry.voltage_mv
+        if cal_state.get("max_voltage_mv") is None or telemetry.voltage_mv > cal_state["max_voltage_mv"]:
+            cal_state["max_voltage_mv"] = telemetry.voltage_mv
+
+    phase = cal_state.get("phase", "discharging")
+    floor = float(cal_state.get("floor_pct", 5.0))
+
+    if phase == "discharging":
+        if pct <= floor:
+            cal_state["phase"] = "charging"
+            cal_state["charge_start_mwh"] = telemetry.remaining_mwh
+            return Decision("ON", f"calibration_charging (reached {pct:.1f}% <= {floor:.0f}%)", emergency=True), cal_state, False
+        return Decision("OFF", f"calibration_discharging ({pct:.1f}% -> {floor:.0f}%)"), cal_state, False
+
+    if phase == "charging":
+        full_reached = pct >= 99.5 or (telemetry.os_pct is not None and telemetry.os_pct >= 100.0 and telemetry.charging is False)
+        if full_reached:
+            cal_state["phase"] = "settling"
+            cal_state["settle_until"] = now + settle_seconds
+            return Decision("ON", f"calibration_settling ({pct:.1f}%, {settle_seconds // 60}m top-off)"), cal_state, False
+        return Decision("ON", f"calibration_charging ({pct:.1f}% -> 100%)"), cal_state, False
+
+    if phase == "settling":
+        settle_until = float(cal_state.get("settle_until") or now)
+        if now >= settle_until:
+            return None, None, True
+        rem_min = max(1, int((settle_until - now) / 60))
+        return Decision("ON", f"calibration_settling ({rem_min}m left)"), cal_state, False
+
+    return None, None, False
+
+
 def decide_action(
     telemetry: Optional[BatteryTelemetry],
     cpu_pct: float,
@@ -123,26 +182,30 @@ def decide_action(
     override: Optional[dict[str, Any]],
     now: float,
 ) -> Decision:
-    """Pure decision engine for 40%-70% battery control + workload override + failsafes."""
+    """Pure decision engine for battery charge control + workload override + failsafes."""
     # 1. Telemetry failure -> fail-safe ON.
     if telemetry is None or telemetry.effective_pct is None:
         return Decision("ON", "telemetry_unavailable_failsafe", emergency=True)
 
     pct = telemetry.effective_pct
 
-    # 2. Emergency low battery floor ALWAYS overrides everything.
+    # 2. Manual override (force_on / force_off).
+    # Allow manual force_off down to 5% so the user can discharge for calibration,
+    # while still keeping a hard 5% safety floor against accidental deep drain.
+    if override and override.get("mode") == "force_on":
+        return Decision("ON", "manual_override_force_on")
+    if override and override.get("mode") == "force_off":
+        if pct <= 5.0:
+            return Decision("ON", f"manual_off_safety_floor ({pct:.1f}% <= 5%)", emergency=True)
+        return Decision("OFF", "manual_override_force_off")
+
+    # 3. Emergency low battery floor ALWAYS overrides auto mode.
     if pct <= thresholds.emergency_floor_pct:
         return Decision(
             "ON",
             f"emergency_floor ({pct:.1f}% <= {thresholds.emergency_floor_pct:.0f}%)",
             emergency=True,
         )
-
-    # 3. Manual override (force_on / force_off).
-    if override and override.get("mode") == "force_on":
-        return Decision("ON", "manual_override_force_on")
-    if override and override.get("mode") == "force_off":
-        return Decision("OFF", "manual_override_force_off")
 
     # 4. Sustained CPU workload override -> keep plug ON so laptop doesn't throttle or cycle under load.
     busy = update_workload_state(state, cpu_pct, workload_cfg, now)
@@ -264,6 +327,24 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
     state = ControllerState()
     cpu_sampler = CpuLoadSampler()
     cpu_window: deque[float] = deque(maxlen=2)
+    last_history_ts = 0.0
+    last_logged_plug: Optional[bool] = None
+    last_logged_mode: Optional[str] = None
+
+    backfilled = backfill_history_from_log()
+    if backfilled:
+        log.info("Backfilled %d historical samples from battery-guard.log into history.csv", backfilled)
+
+    if not once:
+        web_port = int(cfg.get("dashboard", {}).get("port", 4757))
+        start_dashboard_server(
+            cfg_path=cfg_path,
+            heartbeat_path=HEARTBEAT_PATH,
+            load_cfg_fn=load_config,
+            save_override_fn=save_override,
+            set_band_fn=set_charge_band,
+            port=web_port,
+        )
 
     log.info(
         "Starting Battery Guard on %s (plug=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds, dry_run=%s)",
@@ -320,7 +401,32 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             log.warning("Could not read plug status: %s", exc)
 
         override = load_override(now=now)
-        decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+        cal_state = load_calibration_state()
+        active_mode = "auto"
+
+        if cal_state is not None and telemetry is not None:
+            active_mode = f"calibrate:{cal_state.get('phase', 'discharging')}"
+            cal_decision, updated_cal, completed = evaluate_calibration(cal_state, telemetry, now)
+            if completed:
+                rec = record_completed_calibration(
+                    cal_state,
+                    after_full_mwh=telemetry.full_charge_mwh,
+                    end_mwh=telemetry.remaining_mwh,
+                )
+                log.info(
+                    "Calibration complete! FullChargeCapacity: %s -> %s mWh",
+                    rec.get("before_full_mwh"),
+                    rec.get("after_full_mwh"),
+                )
+                active_mode = "auto"
+                decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+            else:
+                save_calibration_state(updated_cal)
+                decision = cal_decision or decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+        else:
+            if override:
+                active_mode = str(override.get("mode", "override"))
+            decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
 
         pct_str = f"{telemetry.effective_pct:.1f}%" if (telemetry and telemetry.effective_pct is not None) else "N/A"
         mwh_str = (
@@ -343,22 +449,60 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             decision.reason,
         )
 
+        switched = False
         if not dry_run:
             try:
                 if decision.action == "ON" and state.plug_is_on is not True:
                     plug.set_power(True)
                     state.plug_is_on = True
                     state.last_switch_ts = now
+                    switched = True
                 elif decision.action == "OFF" and state.plug_is_on is not False:
                     plug.set_power(False)
                     state.plug_is_on = False
                     state.last_switch_ts = now
                     state.last_countdown_refresh_ts = now
+                    switched = True
                 elif state.plug_is_on is False and (now - state.last_countdown_refresh_ts) >= refresh_s:
                     if plug.refresh_off_countdown():
                         state.last_countdown_refresh_ts = now
             except Exception as exc:
                 log.error("Failed to command plug '%s': %s", plug_cfg.name, exc)
+
+        # Persist structured history every 60s or on any plug/mode transition.
+        if telemetry is not None and (
+            switched
+            or last_logged_plug != state.plug_is_on
+            or last_logged_mode != active_mode
+            or (now - last_history_ts) >= 60.0
+        ):
+            try:
+                append_history(
+                    {
+                        "timestamp": round(now, 1),
+                        "iso_time": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                        "real_pct": telemetry.effective_pct,
+                        "os_pct": telemetry.os_pct,
+                        "remaining_mwh": telemetry.remaining_mwh,
+                        "full_charge_mwh": telemetry.full_charge_mwh,
+                        "voltage_mv": telemetry.voltage_mv,
+                        "ac_online": telemetry.power_online,
+                        "charging": telemetry.charging,
+                        "charge_rate_mw": telemetry.charge_rate_mw,
+                        "discharge_rate_mw": telemetry.discharge_rate_mw,
+                        "cpu_pct": cpu_avg,
+                        "plug_is_on": state.plug_is_on,
+                        "workload_override": state.workload_override,
+                        "mode": active_mode,
+                        "action": decision.action,
+                        "reason": decision.reason,
+                    }
+                )
+                last_history_ts = now
+                last_logged_plug = state.plug_is_on
+                last_logged_mode = active_mode
+            except Exception as exc:
+                log.warning("Could not append history.csv: %s", exc)
 
         write_heartbeat(telemetry, cpu_avg, decision, state, plug_cfg)
 
@@ -442,6 +586,25 @@ def show_status(cfg_path: Path) -> int:
             plug = TuyaPlug(PlugConfig.from_dict(cfg["plug"]))
             is_on, dps, _ = plug.status()
             print(f"Plug:       {plug.cfg.name} ({plug._resolved_ip or plug.cfg.ip}) -> {'ON' if is_on else 'OFF'} | DPS={dps}")
+            m = compute_metrics(cfg)
+            if m["health_pct"] is not None:
+                print(
+                    f"Health:     {m['health_pct']:.1f}% ({m['latest_full_mwh']} / {m['design_mwh']} mWh) | "
+                    f"Est. Cycles: {m['lifetime_cycles_est']} / {m['rated_cycles']} (+{m['tracked_efc']} EFC)"
+                )
+            eff = m["efficiency"]
+            print(
+                f"Efficiency: ~{eff['wear_savings_pct']:.0f}% less wear vs 0-100% | "
+                f"+100 EFC est: {eff['proj_health_plus_100_efc_band']}% (band) vs {eff['proj_health_plus_100_efc_full']}% (full)"
+            )
+            print(
+                f"Activity:   {m['toggles_24h']} toggles/24h | {m['efc_per_day']} EFC/day | "
+                f"avg charge {m['avg_charge_min']}m / discharge {m['avg_discharge_min']}m | "
+                f"dashboard http://127.0.0.1:4757/"
+            )
+            if m["calibration_state"]:
+                cs = m["calibration_state"]
+                print(f"Calibrate:  ACTIVE phase={cs['phase']} (floor {cs['floor_pct']}%, min {cs.get('min_pct_reached')}%)")
         except Exception as exc:
             print(f"Plug:       ERROR ({exc})")
     else:
@@ -475,12 +638,33 @@ def main() -> int:
     parser.add_argument("--force-off", action="store_true", help="Set manual override: keep plug OFF")
     parser.add_argument("--auto", action="store_true", help="Clear manual override and return to auto charge band")
     parser.add_argument("--set-band", nargs=2, type=float, metavar=("LOW", "HIGH"), help="Update charge band (e.g. --set-band 45 55)")
+    parser.add_argument("--calibrate", action="store_true", help="Start guided calibration (discharge to floor -> 100%% -> auto)")
+    parser.add_argument("--floor", type=float, default=5.0, help="Discharge floor %% for --calibrate (default 5.0)")
+    parser.add_argument("--cancel-calibrate", action="store_true", help="Cancel active calibration and return to auto")
+    parser.add_argument("--hp-check-file", type=Path, default=None, help="Parse and save an HP Battery Check text file")
     parser.add_argument("--minutes", type=int, default=None, help="Optional expiry in minutes for --force-on/--force-off")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
     if args.set_band:
         return set_charge_band(args.config, args.set_band[0], args.set_band[1])
+    if args.calibrate:
+        telem = None
+        try:
+            telem = read_battery_local()
+        except Exception:
+            pass
+        cal = start_calibration(args.floor, current_full_mwh=telem.full_charge_mwh if telem else None)
+        print(f"Calibration started: discharging to {cal['floor_pct']}%, then charging to 100% + 15m settle.")
+        return 0
+    if args.cancel_calibrate:
+        save_calibration_state(None)
+        print("Calibration cancelled: back to auto mode.")
+        return 0
+    if args.hp_check_file:
+        entry = save_hp_check(args.hp_check_file.read_text(encoding="utf-8"))
+        print(f"Saved HP Battery Check: {json.dumps(entry)}")
+        return 0
     if args.force_on:
         save_override("force_on", args.minutes)
         print(f"Manual override set: force_on (minutes={args.minutes or 'indefinite'})")

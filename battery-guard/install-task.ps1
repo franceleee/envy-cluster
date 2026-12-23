@@ -62,4 +62,11 @@ if (-not $NoShortcut -and -not $Watchdog) {
     $Sc.Description = "Show live Battery Guard telemetry and GHome WP6 smart plug status"
     $Sc.Save()
     Write-Host "Created Desktop shortcut: $ShortcutPath" -ForegroundColor Green
+
+    $DashShortcutPath = Join-Path $Desktop "Battery Guard Dashboard.lnk"
+    $ScDash = $Wsh.CreateShortcut($DashShortcutPath)
+    $ScDash.TargetPath = "http://127.0.0.1:4757/"
+    $ScDash.Description = "Open Battery Guard live web dashboard (charts, calibration, HP checks)"
+    $ScDash.Save()
+    Write-Host "Created Desktop shortcut: $DashShortcutPath" -ForegroundColor Green
 }

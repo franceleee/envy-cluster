@@ -7,8 +7,10 @@ from battery_guard import (
     ControllerThresholds,
     WorkloadConfig,
     decide_action,
+    evaluate_calibration,
 )
 from telemetry import BatteryTelemetry, parse_wmi_payload
+from tracker import parse_hp_check
 
 
 def make_telem(pct: float, power_online: bool = True) -> BatteryTelemetry:
@@ -79,7 +81,7 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertEqual(d4.action, "OFF")
         self.assertFalse(st.workload_override)
 
-    def test_emergency_floor_overrides_manual_off_and_cooldown(self) -> None:
+    def test_emergency_floor_overrides_auto_and_manual_off_has_5pct_safety_floor(self) -> None:
         st = ControllerState(plug_is_on=False, last_switch_ts=995.0)
         d = decide_action(
             make_telem(24.5, power_online=False),
@@ -87,11 +89,78 @@ class BatteryGuardTests(unittest.TestCase):
             st,
             self.thresholds,
             self.workload,
-            {"mode": "force_off"},
+            None,
             1000.0,
         )
         self.assertEqual(d.action, "ON")
         self.assertTrue(d.emergency)
+
+        # Manual force_off allows discharging below 25% for calibration, but still enforces 5% floor.
+        d_manual = decide_action(
+            make_telem(18.0, power_online=False),
+            5.0,
+            st,
+            self.thresholds,
+            self.workload,
+            {"mode": "force_off"},
+            1000.0,
+        )
+        self.assertEqual(d_manual.action, "OFF")
+
+        d_floor = decide_action(
+            make_telem(4.5, power_online=False),
+            5.0,
+            st,
+            self.thresholds,
+            self.workload,
+            {"mode": "force_off"},
+            1000.0,
+        )
+        self.assertEqual(d_floor.action, "ON")
+        self.assertTrue(d_floor.emergency)
+
+    def test_guided_calibration_lifecycle(self) -> None:
+        cal = {"phase": "discharging", "floor_pct": 5.0, "before_full_mwh": 44250}
+        d1, cal, done1 = evaluate_calibration(cal, make_telem(40.0, False), 1000.0, settle_seconds=900)
+        self.assertEqual(d1.action, "OFF")
+        self.assertEqual(cal["phase"], "discharging")
+        self.assertFalse(done1)
+
+        d2, cal, done2 = evaluate_calibration(cal, make_telem(4.8, False), 2000.0, settle_seconds=900)
+        self.assertEqual(d2.action, "ON")
+        self.assertEqual(cal["phase"], "charging")
+        self.assertFalse(done2)
+
+        d3, cal, done3 = evaluate_calibration(cal, make_telem(99.6, True), 5000.0, settle_seconds=900)
+        self.assertEqual(d3.action, "ON")
+        self.assertEqual(cal["phase"], "settling")
+        self.assertFalse(done3)
+
+        d4, cal4, done4 = evaluate_calibration(cal, make_telem(100.0, True), 6000.0, settle_seconds=900)
+        self.assertIsNone(d4)
+        self.assertIsNone(cal4)
+        self.assertTrue(done4)
+
+    def test_hp_battery_check_parser(self) -> None:
+        sample = """
+        Cycle count: 365 / 1000
+        Temperature: 34 °C
+        Current: -1555 mA
+        Terminal Voltage: 11379 mV
+        Design Voltage: 11550 mV
+        Design Capacity: 51 WHr
+        Full Charge Capacity: 44 WHr (86%)
+        Remaining Capacity: 24 WHr
+        Adaptive Battery Optimizer: Enabled/Activated
+        """
+        parsed = parse_hp_check(sample)
+        self.assertEqual(parsed["cycle_count"], 365)
+        self.assertEqual(parsed["rated_cycles"], 1000)
+        self.assertEqual(parsed["temp_c"], 34.0)
+        self.assertEqual(parsed["current_ma"], -1555)
+        self.assertEqual(parsed["design_capacity_mwh"], 51000)
+        self.assertEqual(parsed["full_charge_mwh"], 44000)
+        self.assertEqual(parsed["hp_health_pct"], 86)
 
     def test_telemetry_failure_failsafe_on(self) -> None:
         st = ControllerState(plug_is_on=False)

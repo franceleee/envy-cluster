@@ -3,16 +3,23 @@
   Show live Battery Guard status and optionally set a manual override.
 #>
 param(
-    [ValidateSet("status", "on", "off", "auto")]
+    [ValidateSet("status", "on", "off", "auto", "calibrate", "cancel")]
     [string]$Action = "status",
     [int]$Minutes = 0,
     [double]$Low = -1,
-    [double]$High = -1
+    [double]$High = -1,
+    [double]$Floor = 5,
+    [switch]$Dashboard
 )
 
 $Root = $PSScriptRoot
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
 $Script = Join-Path $Root "battery_guard.py"
+
+if ($Dashboard) {
+    Start-Process "http://127.0.0.1:4757/"
+    return
+}
 
 if ($Low -ge 0 -or $High -ge 0) {
     if ($Low -lt 0 -or $High -lt 0) {
@@ -31,6 +38,12 @@ switch ($Action) {
     }
     "auto" {
         & $Py $Script --auto
+    }
+    "calibrate" {
+        & $Py $Script --calibrate --floor $Floor
+    }
+    "cancel" {
+        & $Py $Script --cancel-calibrate
     }
 }
 

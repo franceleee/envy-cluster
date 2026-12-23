@@ -26,6 +26,15 @@
     "interval_seconds": 10,
     "countdown_refresh_seconds": 600
   },
+  "dashboard": {
+    "port": 4757
+  },
+  "baseline": {
+    "design_capacity_mwh": 51000,
+    "baseline_full_charge_mwh": 44250,
+    "initial_cycle_count": 365,
+    "rated_cycles": 1000
+  },
   "watchdog": {
     "enabled": true,
     "target_ssh_alias": "worker",

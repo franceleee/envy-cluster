@@ -1,0 +1,496 @@
+"""Persistent battery history, HP Battery Check parser, calibration log, and cycle efficiency metrics."""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+BASE_DIR = Path(__file__).resolve().parent
+LOGS_DIR = BASE_DIR / "logs"
+HISTORY_CSV = LOGS_DIR / "history.csv"
+CALIBRATIONS_PATH = LOGS_DIR / "calibrations.json"
+CALIBRATION_STATE_PATH = LOGS_DIR / "calibration_state.json"
+HP_CHECKS_PATH = LOGS_DIR / "hp_checks.json"
+LOG_FILE = LOGS_DIR / "battery-guard.log"
+
+HISTORY_FIELDS = [
+    "timestamp",
+    "iso_time",
+    "real_pct",
+    "os_pct",
+    "remaining_mwh",
+    "full_charge_mwh",
+    "voltage_mv",
+    "ac_online",
+    "charging",
+    "charge_rate_mw",
+    "discharge_rate_mw",
+    "cpu_pct",
+    "plug_is_on",
+    "workload_override",
+    "mode",
+    "action",
+    "reason",
+]
+
+
+def ensure_history_header() -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if not HISTORY_CSV.exists():
+        with HISTORY_CSV.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+            writer.writeheader()
+
+
+def append_history(row: dict[str, Any]) -> None:
+    ensure_history_header()
+    clean = {k: row.get(k, "") for k in HISTORY_FIELDS}
+    with HISTORY_CSV.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+        writer.writerow(clean)
+
+
+_LOG_LINE_RE = re.compile(
+    r"^(?P<dt>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] "
+    r"batt=(?P<pct>[\d.]+)% \((?P<rem>\d+)/(?P<full>\d+)mWh, (?P<mv>\d+)mV, ac=(?P<ac>\w+)\) "
+    r"cpu=(?P<cpu>[\d.]+)% plug=(?P<plug>\w+) -> (?P<act>\w+) \((?P<reason>.*)\)$"
+)
+
+
+def backfill_history_from_log() -> int:
+    """One-time backfill of existing battery-guard.log lines into history.csv (1 sample/min + transitions)."""
+    if HISTORY_CSV.exists() or not LOG_FILE.exists():
+        return 0
+    ensure_history_header()
+    written = 0
+    last_ts = 0.0
+    last_plug = None
+    with LOG_FILE.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = _LOG_LINE_RE.match(line.strip())
+            if not m:
+                continue
+            dt = datetime.strptime(m.group("dt"), "%Y-%m-%d %H:%M:%S")
+            ts = dt.timestamp()
+            plug_on = m.group("plug") == "ON"
+            is_transition = last_plug is not None and plug_on != last_plug
+            if not is_transition and (ts - last_ts) < 55:
+                continue
+            append_history(
+                {
+                    "timestamp": round(ts, 1),
+                    "iso_time": dt.isoformat(timespec="seconds"),
+                    "real_pct": float(m.group("pct")),
+                    "os_pct": "",
+                    "remaining_mwh": int(m.group("rem")),
+                    "full_charge_mwh": int(m.group("full")),
+                    "voltage_mv": int(m.group("mv")),
+                    "ac_online": m.group("ac") == "True",
+                    "charging": m.group("ac") == "True",
+                    "charge_rate_mw": "",
+                    "discharge_rate_mw": "",
+                    "cpu_pct": float(m.group("cpu")),
+                    "plug_is_on": plug_on,
+                    "workload_override": "workload_override" in m.group("reason"),
+                    "mode": "auto",
+                    "action": m.group("act"),
+                    "reason": m.group("reason"),
+                }
+            )
+            last_ts = ts
+            last_plug = plug_on
+            written += 1
+    return written
+
+
+def parse_hp_check(text: str) -> dict[str, Any]:
+    """Parse an HP Battery Check / HP Support Assistant report block."""
+    out: dict[str, Any] = {
+        "timestamp": time.time(),
+        "iso_time": datetime.now().isoformat(timespec="seconds"),
+    }
+
+    def find(pattern: str) -> Optional[re.Match[str]]:
+        return re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+
+    if m := find(r"Cycle\s+count\s*:\s*(\d+)\s*(?:/\s*(\d+))?"):
+        out["cycle_count"] = int(m.group(1))
+        if m.group(2):
+            out["rated_cycles"] = int(m.group(2))
+    if m := find(r"Temperature\s*:\s*(-?\d+(?:\.\d+)?)\s*(?:°|deg)?\s*C"):
+        out["temp_c"] = float(m.group(1))
+    if m := find(r"Current\s*:\s*(-?\d+)\s*mA"):
+        out["current_ma"] = int(m.group(1))
+    if m := find(r"Terminal\s+Voltage\s*:\s*(\d+)\s*mV"):
+        out["terminal_voltage_mv"] = int(m.group(1))
+    if m := find(r"Design\s+Voltage\s*:\s*(\d+)\s*mV"):
+        out["design_voltage_mv"] = int(m.group(1))
+    if m := find(r"Design\s+Capacity\s*:\s*(\d+(?:\.\d+)?)\s*(m?WHr|mWh|Wh)"):
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        out["design_capacity_mwh"] = int(round(val if unit.startswith("m") else val * 1000))
+    if m := find(r"Full\s+Charge\s+Capacity\s*:\s*(\d+(?:\.\d+)?)\s*(m?WHr|mWh|Wh)(?:\s*\((\d+)%\))?"):
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        out["full_charge_mwh"] = int(round(val if unit.startswith("m") else val * 1000))
+        if m.group(3):
+            out["hp_health_pct"] = int(m.group(3))
+    if m := find(r"Remaining\s+Capacity\s*:\s*(\d+(?:\.\d+)?)\s*(m?WHr|mWh|Wh)"):
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        out["remaining_mwh"] = int(round(val if unit.startswith("m") else val * 1000))
+    if m := find(r"Adaptive\s+Battery\s+Optimizer\s*:\s*(.+)"):
+        out["adaptive_optimizer"] = m.group(1).strip()
+    if m := find(r"AC\s+Power\s*:\s*(Yes|No|True|False)"):
+        out["ac_power"] = m.group(1).strip().lower() in ("yes", "true")
+    if m := find(r"Serial\s+Number\s*:\s*(.+)"):
+        out["serial_number"] = m.group(1).strip()
+    if m := find(r"Manufacturer\s*:\s*(.+)"):
+        out["manufacturer"] = m.group(1).strip()
+
+    if len(out) <= 2:
+        raise ValueError("Could not recognize any HP Battery Check fields in the pasted text.")
+    return out
+
+
+def load_json_list(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_hp_check(text: str) -> dict[str, Any]:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    entry = parse_hp_check(text)
+    items = load_json_list(HP_CHECKS_PATH)
+    items.append(entry)
+    HP_CHECKS_PATH.write_text(json.dumps(items, indent=2), encoding="utf-8")
+    return entry
+
+
+def load_calibration_state() -> Optional[dict[str, Any]]:
+    if not CALIBRATION_STATE_PATH.exists():
+        return None
+    try:
+        return json.loads(CALIBRATION_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_calibration_state(state: Optional[dict[str, Any]]) -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if state is None:
+        CALIBRATION_STATE_PATH.unlink(missing_ok=True)
+        return
+    CALIBRATION_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def start_calibration(floor_pct: float = 5.0, current_full_mwh: Optional[int] = None) -> dict[str, Any]:
+    floor = max(0.0, min(20.0, float(floor_pct)))
+    state = {
+        "phase": "discharging",
+        "floor_pct": floor,
+        "started_at": time.time(),
+        "started_iso": datetime.now().isoformat(timespec="seconds"),
+        "before_full_mwh": current_full_mwh,
+        "min_pct_reached": None,
+        "min_voltage_mv": None,
+        "max_voltage_mv": None,
+        "charge_start_mwh": None,
+        "settle_until": None,
+    }
+    save_calibration_state(state)
+    return state
+
+
+def record_completed_calibration(cal_state: dict[str, Any], after_full_mwh: Optional[int], end_mwh: Optional[int]) -> dict[str, Any]:
+    now = time.time()
+    record = {
+        "started_at": cal_state.get("started_at"),
+        "started_iso": cal_state.get("started_iso"),
+        "finished_at": now,
+        "finished_iso": datetime.now().isoformat(timespec="seconds"),
+        "floor_pct": cal_state.get("floor_pct"),
+        "before_full_mwh": cal_state.get("before_full_mwh"),
+        "after_full_mwh": after_full_mwh,
+        "min_pct_reached": cal_state.get("min_pct_reached"),
+        "min_voltage_mv": cal_state.get("min_voltage_mv"),
+        "max_voltage_mv": cal_state.get("max_voltage_mv"),
+        "mwh_charged": (
+            (end_mwh - cal_state["charge_start_mwh"])
+            if (end_mwh is not None and cal_state.get("charge_start_mwh") is not None)
+            else None
+        ),
+    }
+    items = load_json_list(CALIBRATIONS_PATH)
+    items.append(record)
+    CALIBRATIONS_PATH.write_text(json.dumps(items, indent=2), encoding="utf-8")
+    save_calibration_state(None)
+    return record
+
+
+def _to_float(val: Any) -> Optional[float]:
+    if val in (None, ""):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(val: Any) -> Optional[int]:
+    if val in (None, ""):
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if val in (None, ""):
+        return None
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _shallow_wear_factor(low_pct: float, high_pct: float) -> float:
+    """Rough Li-ion wear multiplier per Equivalent Full Cycle relative to 0%-100% cycling."""
+    dod = max(5.0, high_pct - low_pct)
+    mid = (low_pct + high_pct) / 2.0
+    # Shallow mid-band cycling (e.g. 45-55%, DoD=10%, mid=50%) causes ~0.25-0.30x wear per EFC.
+    # Wider or higher-voltage bands increase stress.
+    dod_factor = min(1.0, 0.22 + (dod / 100.0) * 0.78)
+    voltage_factor = 1.0 if mid <= 55.0 else (1.0 + ((mid - 55.0) / 45.0) * 0.8)
+    return round(min(1.5, dod_factor * voltage_factor), 2)
+
+
+def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[str, Any]:
+    """Compute cycle counts, wear efficiency estimates, empirical fade, and chart series."""
+    now = time.time()
+    baseline = cfg.get("baseline", {})
+    design_mwh = _to_int(baseline.get("design_capacity_mwh"))
+    initial_cycles = _to_float(baseline.get("initial_cycle_count")) or 0.0
+    rated_cycles = _to_int(baseline.get("rated_cycles")) or 1000
+
+    th = cfg.get("thresholds", {})
+    low_pct = float(th.get("low_pct", 45.0))
+    high_pct = float(th.get("high_pct", 55.0))
+
+    rows: list[dict[str, Any]] = []
+    if HISTORY_CSV.exists():
+        with HISTORY_CSV.open("r", encoding="utf-8", errors="ignore") as f:
+            for r in csv.DictReader(f):
+                ts = _to_float(r.get("timestamp"))
+                if ts is None:
+                    continue
+                rows.append(
+                    {
+                        "ts": ts,
+                        "iso": r.get("iso_time", ""),
+                        "pct": _to_float(r.get("real_pct")),
+                        "rem_mwh": _to_int(r.get("remaining_mwh")),
+                        "full_mwh": _to_int(r.get("full_charge_mwh")),
+                        "mv": _to_int(r.get("voltage_mv")),
+                        "cpu": _to_float(r.get("cpu_pct")),
+                        "ac": _to_bool(r.get("ac_online")),
+                        "plug": _to_bool(r.get("plug_is_on")),
+                        "wl": _to_bool(r.get("workload_override")) or False,
+                        "mode": r.get("mode", "auto"),
+                        "action": r.get("action", ""),
+                        "reason": r.get("reason", ""),
+                    }
+                )
+
+    hp_checks = load_json_list(HP_CHECKS_PATH)
+    calibrations = load_json_list(CALIBRATIONS_PATH)
+    cal_state = load_calibration_state()
+
+    total_discharged_mwh = 0
+    total_charged_mwh = 0
+    toggles_24h = 0
+    transitions: list[dict[str, Any]] = []
+    charge_legs_min: list[float] = []
+    discharge_legs_min: list[float] = []
+    voltages: list[int] = []
+    wl_samples = 0
+    total_samples_24h = 0
+
+    prev = None
+    leg_start_ts: Optional[float] = None
+    leg_plug: Optional[bool] = None
+    latest_full_mwh = _to_int(baseline.get("baseline_full_charge_mwh"))
+
+    for r in rows:
+        if r["full_mwh"]:
+            latest_full_mwh = r["full_mwh"]
+        if r["mv"]:
+            voltages.append(r["mv"])
+        if (now - r["ts"]) <= 86400:
+            total_samples_24h += 1
+            if r["wl"]:
+                wl_samples += 1
+
+        if prev is not None:
+            dt_s = r["ts"] - prev["ts"]
+            if 0 < dt_s < 3600 and r["rem_mwh"] is not None and prev["rem_mwh"] is not None:
+                diff = r["rem_mwh"] - prev["rem_mwh"]
+                if diff < 0:
+                    total_discharged_mwh += -diff
+                elif diff > 0:
+                    total_charged_mwh += diff
+
+            if r["plug"] is not None and prev["plug"] is not None and r["plug"] != prev["plug"]:
+                if (now - r["ts"]) <= 86400:
+                    toggles_24h += 1
+                transitions.append(
+                    {
+                        "ts": r["ts"],
+                        "iso": r["iso"],
+                        "to": "ON" if r["plug"] else "OFF",
+                        "pct": r["pct"],
+                        "mv": r["mv"],
+                        "reason": r["reason"],
+                    }
+                )
+                if leg_start_ts is not None and leg_plug is not None:
+                    dur_min = round((r["ts"] - leg_start_ts) / 60.0, 1)
+                    if 1.0 <= dur_min <= 720.0:
+                        if leg_plug:
+                            charge_legs_min.append(dur_min)
+                        else:
+                            discharge_legs_min.append(dur_min)
+                leg_start_ts = r["ts"]
+                leg_plug = r["plug"]
+        else:
+            leg_start_ts = r["ts"]
+            leg_plug = r["plug"]
+        prev = r
+
+    ref_full = latest_full_mwh or design_mwh or 44250
+    tracked_efc = round(total_discharged_mwh / ref_full, 3) if ref_full > 0 else 0.0
+    span_days = max(1 / 24, (rows[-1]["ts"] - rows[0]["ts"]) / 86400.0) if len(rows) >= 2 else (1 / 24)
+    efc_per_day = round(tracked_efc / span_days, 2) if len(rows) >= 2 else 0.0
+
+    health_pct = round((latest_full_mwh / design_mwh) * 100.0, 2) if (latest_full_mwh and design_mwh) else None
+    wear_factor = _shallow_wear_factor(low_pct, high_pct)
+    effective_wear_efc = round(tracked_efc * wear_factor, 3)
+    lifetime_cycles_est = round(initial_cycles + tracked_efc, 2)
+
+    # Historical fade rate from HP baseline (e.g. 51000 -> 44250 over 365 cycles = ~0.036% / cycle)
+    hist_fade_per_cycle_pct = None
+    if design_mwh and latest_full_mwh and initial_cycles > 0:
+        lost_pct = max(0.0, (1.0 - (latest_full_mwh / design_mwh)) * 100.0)
+        hist_fade_per_cycle_pct = round(lost_pct / initial_cycles, 4)
+
+    # Modeled efficiency projection after +100 and +300 EFC at current band vs. 0-100% / 100% float
+    base_fade = hist_fade_per_cycle_pct if (hist_fade_per_cycle_pct and hist_fade_per_cycle_pct > 0.005) else 0.035
+    cur_h = health_pct if health_pct is not None else 86.8
+    proj_100_band = round(max(50.0, cur_h - (100.0 * base_fade * wear_factor)), 1)
+    proj_100_full = round(max(50.0, cur_h - (100.0 * base_fade)), 1)
+    proj_300_band = round(max(40.0, cur_h - (300.0 * base_fade * wear_factor)), 1)
+    proj_300_full = round(max(40.0, cur_h - (300.0 * base_fade)), 1)
+
+    # Empirical fade fit if we have >= 2 calibrations or >= 2 HP checks with >= 1 cycle delta
+    empirical: dict[str, Any] = {
+        "ready": False,
+        "note": "Need 2+ calibrations (or HP checks over time) to fit your empirical fade curve.",
+    }
+    if len(calibrations) >= 2:
+        c0, c1 = calibrations[0], calibrations[-1]
+        if c0.get("after_full_mwh") and c1.get("after_full_mwh") and c1["finished_at"] > c0["finished_at"]:
+            days = (c1["finished_at"] - c0["finished_at"]) / 86400.0
+            delta_mwh = c1["after_full_mwh"] - c0["after_full_mwh"]
+            empirical = {
+                "ready": True,
+                "source": "calibrations",
+                "span_days": round(days, 1),
+                "delta_mwh": delta_mwh,
+                "mwh_per_30d": round((delta_mwh / days) * 30.0, 1) if days >= 0.5 else None,
+                "note": f"Measured across {len(calibrations)} calibrations ({days:.1f} days).",
+            }
+    elif len(hp_checks) >= 2:
+        h0, h1 = hp_checks[0], hp_checks[-1]
+        if h0.get("full_charge_mwh") and h1.get("full_charge_mwh") and h1["timestamp"] > h0["timestamp"]:
+            days = (h1["timestamp"] - h0["timestamp"]) / 86400.0
+            c_delta = (h1.get("cycle_count", 0) or 0) - (h0.get("cycle_count", 0) or 0)
+            delta_mwh = h1["full_charge_mwh"] - h0["full_charge_mwh"]
+            empirical = {
+                "ready": True,
+                "source": "hp_checks",
+                "span_days": round(days, 1),
+                "cycle_delta": c_delta,
+                "delta_mwh": delta_mwh,
+                "note": f"Measured across {len(hp_checks)} HP checks ({days:.1f} days, +{c_delta} BMS cycles).",
+            }
+
+    # Downsample chart points evenly if history is long
+    chart_rows = rows
+    if len(rows) > max_chart_points:
+        step = len(rows) / max_chart_points
+        chart_rows = [rows[int(i * step)] for i in range(max_chart_points - 1)] + [rows[-1]]
+
+    return {
+        "samples_total": len(rows),
+        "span_days": round(span_days, 2),
+        "design_mwh": design_mwh,
+        "latest_full_mwh": latest_full_mwh,
+        "health_pct": health_pct,
+        "initial_cycles": initial_cycles,
+        "rated_cycles": rated_cycles,
+        "tracked_efc": tracked_efc,
+        "effective_wear_efc": effective_wear_efc,
+        "lifetime_cycles_est": lifetime_cycles_est,
+        "total_discharged_mwh": total_discharged_mwh,
+        "total_charged_mwh": total_charged_mwh,
+        "toggles_24h": toggles_24h,
+        "efc_per_day": efc_per_day,
+        "avg_charge_min": round(sum(charge_legs_min) / len(charge_legs_min), 1) if charge_legs_min else None,
+        "avg_discharge_min": round(sum(discharge_legs_min) / len(discharge_legs_min), 1) if discharge_legs_min else None,
+        "voltage_min_mv": min(voltages) if voltages else None,
+        "voltage_avg_mv": round(sum(voltages) / len(voltages)) if voltages else None,
+        "voltage_max_mv": max(voltages) if voltages else None,
+        "workload_override_pct_24h": round((wl_samples / total_samples_24h) * 100.0, 1) if total_samples_24h else 0.0,
+        "band": {"low_pct": low_pct, "high_pct": high_pct},
+        "efficiency": {
+            "shallow_wear_factor": wear_factor,
+            "wear_savings_pct": round((1.0 - wear_factor) * 100.0, 0),
+            "hist_fade_per_cycle_pct": hist_fade_per_cycle_pct,
+            "proj_health_plus_100_efc_band": proj_100_band,
+            "proj_health_plus_100_efc_full": proj_100_full,
+            "proj_health_plus_300_efc_band": proj_300_band,
+            "proj_health_plus_300_efc_full": proj_300_full,
+        },
+        "empirical": empirical,
+        "calibration_state": cal_state,
+        "calibrations": calibrations[-10:],
+        "hp_checks": hp_checks[-15:],
+        "transitions": transitions[-15:],
+        "chart": [
+            {
+                "ts": r["ts"],
+                "iso": r["iso"],
+                "pct": r["pct"],
+                "mv": r["mv"],
+                "full_mwh": r["full_mwh"],
+                "cpu": r["cpu"],
+                "plug": r["plug"],
+            }
+            for r in chart_rows
+        ],
+    }
