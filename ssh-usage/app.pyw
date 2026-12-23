@@ -24,7 +24,7 @@ LIGHT = dict(page="#f4f4f4", card="#ffffff", line="#e2e2e2", ink="#191919", soft
              pick="#cce3fd", good="#006c10", bad="#a35a00", field="#ffffff")
 
 KINDS = {"other": "Other command", "interactive": "Terminal session", "usage tracker": "Tracker check-in",
-         "species tracker": "Species tracker", collect.UNKNOWN: "Not recorded"}
+         "species tracker": "Species tracker", "pool link": "Envy Pool link", collect.UNKNOWN: "Not recorded"}
 ALL_REAL, ALL_AUTO, ALL_UNKNOWN, ALL_FAILED = "All real work", "Automatic check-ins", "Purpose not recorded", "Refused or dropped"
 ANY_DAY, ANY_PROJECT, NO_PROJECT = "All days", "All projects", "No project"
 BY_TIME, BY_COUNT, BY_DATA, BY_TOKENS, BY_COST = "Time worked", "Connections", "Data moved", "Tokens for the jobs", "Cost of the jobs"

@@ -1,0 +1,14 @@
+## The name and the cookie are set by Pool.Application: they differ per PC, and the cookie must not show in the task manager.
+## Pool.Epmd replaces the usual port lookup service, so nothing listens on the network.
+-start_epmd false
+-epmd_module Elixir.Pool.Epmd
+-kernel inet_dist_use_interface {127,0,0,1}
+-kernel dist_auto_connect never
+-kernel connect_all false
+-kernel prevent_overlapping_partitions false
+-kernel net_ticktime 20
+## This service only hands out work. It must not keep all processors awake.
++sbwt none
++sbwtdcpu none
++sbwtdio none
++S 4:4

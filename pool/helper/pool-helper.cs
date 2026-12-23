@@ -1,0 +1,464 @@
+// The Windows side of Envy Pool. Built with the compiler that comes with Windows, like ssh-use-log.cs.
+//
+//   pool-helper run -- PROGRAM ARGS...   runs a job and everything it starts, on a desktop nobody sees
+//       writes  O text   a line the job printed
+//               X code   the job ended
+//       reads   pause | resume | kill    when stdin closes the job is killed, so a crash leaves nothing behind
+//   pool-helper load                     writes one line every 2 seconds: how busy this PC is, without the pool's own jobs
+//   pool-helper sheet OUT CELL COLUMNS PICTURE...   puts pictures of CELL x CELL together in one, a picture can also be a column of them
+//   pool-helper start LOG PROGRAM ARGS...  starts a program without a window, output to LOG, and leaves
+//   pool-helper open URL TASK            shows the dashboard, and first starts the pool if it is not running
+//
+// The same source is also built as pool-start.exe, which has no console window. Shortcut and scheduled task use that one.
+
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+static class PoolHelper
+{
+    static readonly object Gate = new object();
+
+    static int Main(string[] a)
+    {
+        try
+        {
+            string mode = a.Length > 0 ? a[0] : "";
+            if (mode == "run" && a.Length > 2 && a[1] == "--") return Run(Rest(a, 2));
+            if (mode == "load") return Load();
+            if (mode == "sheet" && a.Length > 4) return Sheet(a[1], int.Parse(a[2]), int.Parse(a[3]), Rest(a, 4));
+            if (mode == "start" && a.Length > 2) return Start(a[1], Rest(a, 2));
+            if (mode == "open" && a.Length == 3) return Open(a[1], a[2]);
+            Console.Error.WriteLine("usage: pool-helper run|load|sheet|start|open");
+            return 2;
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine("pool-helper: " + e.Message);
+            if (a.Length > 0 && a[0] == "run") { Say("O pool-helper: " + e.Message); Say("X 9001"); }
+            return 1;
+        }
+    }
+
+    static string[] Rest(string[] a, int from) { var r = new string[a.Length - from]; Array.Copy(a, from, r, 0, r.Length); return r; }
+
+    static Stream stdout;
+    static void Say(string line)
+    {
+        lock (Gate)
+        {
+            if (stdout == null) stdout = Console.OpenStandardOutput();
+            byte[] b = Encoding.UTF8.GetBytes(line + "\n");
+            try { stdout.Write(b, 0, b.Length); stdout.Flush(); }
+            catch (IOException) { Environment.Exit(3); }  // nobody is listening any more
+        }
+    }
+
+    // ---- run ----------------------------------------------------------------------------------------------
+
+    static int Run(string[] command)
+    {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception();
+        var limit = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        limit.Basic.LimitFlags = 0x2000 | 0x20;           // kill everything when this helper ends; fixed priority
+        limit.Basic.PriorityClass = 0x4000;               // below normal: whoever uses the PC goes first
+        if (!SetInformationJobObject(job, 9, ref limit, Marshal.SizeOf(limit))) throw new Win32Exception();
+
+        // Windows opened by a job go to a desktop of their own, so they never cover the screen or take the keyboard.
+        const string desktop = "EnvyPool";
+        IntPtr hidden = CreateDesktop(desktop, null, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+
+        SafeFileHandle outRead;
+        PROCESS_INFORMATION child = Launch(command, hidden == IntPtr.Zero ? null : desktop, 0x4 /* suspended */, null, out outRead);
+        if (!AssignProcessToJobObject(job, child.Process)) { TerminateProcess(child.Process, 1); throw new Win32Exception(); }
+        ResumeThread(child.Thread);
+
+        var reader = new Thread(() =>
+        {
+            using (var r = new StreamReader(new FileStream(outRead, FileAccess.Read), new UTF8Encoding(false)))
+            {
+                string line;
+                while ((line = r.ReadLine()) != null) Say("O " + (line.Length > 2000 ? line.Substring(0, 2000) : line));
+            }
+        });
+        reader.IsBackground = true;
+        reader.Start();
+
+        var orders = new Thread(() =>
+        {
+            var input = new StreamReader(Console.OpenStandardInput());
+            string line;
+            while ((line = input.ReadLine()) != null)
+            {
+                line = line.Trim();
+                if (line == "pause") Each(job, NtSuspendProcess, 3);
+                else if (line == "resume") Each(job, NtResumeProcess, 1);
+                else if (line == "kill") break;
+            }
+            TerminateJobObject(job, 9002);
+        });
+        orders.IsBackground = true;
+        orders.Start();
+
+        WaitForSingleObject(child.Process, 0xFFFFFFFF);
+        uint code;
+        GetExitCodeProcess(child.Process, out code);
+        TerminateJobObject(job, 1);  // whatever the job left running
+        reader.Join(5000);
+        Say("X " + code);
+        return 0;
+    }
+
+    delegate int PerProcess(IntPtr process);
+
+    // More than one round for pausing: a program could just have started another one.
+    static void Each(IntPtr job, PerProcess act, int rounds)
+    {
+        var done = new HashSet<int>();
+        for (int round = 0; round < rounds; round++)
+            foreach (int id in JobProcesses(job))
+            {
+                if (!done.Add(id)) continue;
+                IntPtr p = OpenProcess(0x0800, false, id);
+                if (p == IntPtr.Zero) continue;
+                act(p);
+                CloseHandle(p);
+            }
+    }
+
+    static List<int> JobProcesses(IntPtr job)
+    {
+        const int max = 1024;
+        int size = 8 + IntPtr.Size * max;
+        IntPtr mem = Marshal.AllocHGlobal(size);
+        var ids = new List<int>();
+        try
+        {
+            if (!QueryInformationJobObject(job, 3, mem, size, IntPtr.Zero)) return ids;
+            int n = Marshal.ReadInt32(mem, 4);
+            for (int i = 0; i < n; i++) ids.Add((int)Marshal.ReadIntPtr(mem, 8 + i * IntPtr.Size));
+        }
+        finally { Marshal.FreeHGlobal(mem); }
+        return ids;
+    }
+
+    static PROCESS_INFORMATION Launch(string[] command, string desktop, uint flags, SafeFileHandle log, out SafeFileHandle outRead)
+    {
+        var inherit = new SECURITY_ATTRIBUTES();
+        inherit.Length = Marshal.SizeOf(inherit);
+        inherit.Inherit = 1;
+        SafeFileHandle outWrite, nul = CreateFile("NUL", 0x80000000, 3, ref inherit, 3, 0, IntPtr.Zero);
+        outRead = null;
+        if (log != null) outWrite = log;
+        else
+        {
+            if (!CreatePipe(out outRead, out outWrite, ref inherit, 0)) throw new Win32Exception();
+            SetHandleInformation(outRead, 1, 0);
+        }
+        var start = new STARTUPINFO();
+        start.Size = Marshal.SizeOf(start);
+        start.Desktop = desktop;
+        start.Flags = 0x100;
+        start.StdInput = nul.DangerousGetHandle();
+        start.StdOutput = start.StdError = outWrite.DangerousGetHandle();
+        PROCESS_INFORMATION child;
+        bool ok = CreateProcess(null, new StringBuilder(Line(command)), IntPtr.Zero, IntPtr.Zero, true, flags | 0x08000000, IntPtr.Zero, null, ref start, out child);
+        int error = Marshal.GetLastWin32Error();
+        outWrite.Close();
+        nul.Close();
+        if (!ok) throw new Exception("cannot start " + command[0] + ": " + new Win32Exception(error).Message);
+        return child;
+    }
+
+    // The quoting that Windows programs undo by themselves.
+    static string Line(string[] words)
+    {
+        var s = new StringBuilder();
+        foreach (string w in words)
+        {
+            if (s.Length > 0) s.Append(' ');
+            if (w.Length > 0 && w.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) { s.Append(w); continue; }
+            s.Append('"');
+            int slashes = 0;
+            foreach (char c in w)
+            {
+                if (c == '\\') { slashes++; continue; }
+                s.Append('\\', c == '"' ? slashes * 2 + 1 : slashes);
+                slashes = 0;
+                s.Append(c);
+            }
+            s.Append('\\', slashes * 2).Append('"');
+        }
+        return s.ToString();
+    }
+
+    // ---- start --------------------------------------------------------------------------------------------
+
+    static int Start(string log, string[] command)
+    {
+        var inherit = new SECURITY_ATTRIBUTES();
+        inherit.Length = Marshal.SizeOf(inherit);
+        inherit.Inherit = 1;
+        if (File.Exists(log)) File.Copy(log, log + ".old", true);
+        var file = CreateFile(log, 0x40000000, 3, ref inherit, 2, 0x80, IntPtr.Zero);
+        if (file.IsInvalid) throw new Win32Exception();
+        SafeFileHandle none;
+        Launch(command, null, 0, file, out none);
+        return 0;
+    }
+
+    static int Open(string url, string task)
+    {
+        if (!Answers(url))
+        {
+            var run = Process.Start(new ProcessStartInfo("schtasks.exe", "/run /tn \"" + task + "\"") { UseShellExecute = false, CreateNoWindow = true });
+            run.WaitForExit();
+            var clock = Stopwatch.StartNew();
+            while (!Answers(url))
+            {
+                if (clock.Elapsed.TotalSeconds > 40)
+                {
+                    MessageBox(IntPtr.Zero, "The pool service did not start. The reason should be in the logs folder next to this program:\n"
+                        + AppDomain.CurrentDomain.BaseDirectory + "logs", "Envy Pool", 0x10);
+                    return 1;
+                }
+                Thread.Sleep(300);
+            }
+        }
+        Process.Start(url);
+        return 0;
+    }
+
+    static bool Answers(string url)
+    {
+        try
+        {
+            var r = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            r.Timeout = 2000;
+            r.Proxy = null;
+            using (r.GetResponse()) return true;
+        }
+        catch (System.Net.WebException) { return false; }
+    }
+
+    // ---- load ---------------------------------------------------------------------------------------------
+
+    static int Load()
+    {
+        ulong idle0, all0;
+        SystemTimes(out idle0, out all0);
+        var own0 = new Dictionary<int, ulong>();
+        PerformanceCounterCategory gpu = null;
+        var gpu0 = new Dictionary<string, CounterSample>();
+        try { if (PerformanceCounterCategory.Exists("GPU Engine")) gpu = new PerformanceCounterCategory("GPU Engine"); } catch { }
+        while (true)
+        {
+            Thread.Sleep(2000);
+            HashSet<int> pool = PoolProcesses();
+            ulong idle1, all1;
+            SystemTimes(out idle1, out all1);
+            var own1 = new Dictionary<int, ulong>();
+            ulong own = 0;
+            foreach (int id in pool)
+            {
+                ulong t = ProcessTime(id), before;
+                own1[id] = t;
+                own0.TryGetValue(id, out before);
+                if (t > before) own += t - before;
+            }
+            double span = Math.Max(1, all1 - all0);
+            double cpu = 100.0 * (span - (idle1 - idle0)) / span, mine = Math.Min(cpu, 100.0 * own / span);
+            idle0 = idle1; all0 = all1; own0 = own1;
+
+            double gpuAll = 0, gpuOwn = 0;
+            if (gpu != null) try { Gpu(gpu, gpu0, pool, out gpuAll, out gpuOwn); } catch { }
+
+            var mem = new MEMORYSTATUSEX();
+            mem.Length = Marshal.SizeOf(mem);
+            GlobalMemoryStatusEx(ref mem);
+            var last = new LASTINPUTINFO();
+            last.Size = Marshal.SizeOf(last);
+            GetLastInputInfo(ref last);
+            SYSTEM_POWER_STATUS power;
+            GetSystemPowerStatus(out power);
+            int state;
+            bool full = SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4;
+            Say(string.Format(CultureInfo.InvariantCulture,
+                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10}",
+                cpu, cpu - mine, gpuAll, Math.Max(0, gpuAll - gpuOwn), mem.AvailPhys >> 20, mem.TotalPhys >> 20,
+                unchecked((uint)Environment.TickCount - last.Time) / 1000, full ? 1 : 0, power.Ac == 0 ? 0 : 1,
+                power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount));
+        }
+    }
+
+    // Everything that was started by a pool-helper: the jobs, not the pool service itself.
+    static HashSet<int> PoolProcesses()
+    {
+        var parents = new Dictionary<int, int>();
+        var found = new HashSet<int>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        var e = new PROCESSENTRY32();
+        e.Size = Marshal.SizeOf(e);
+        for (bool more = Process32First(snap, ref e); more; more = Process32Next(snap, ref e))
+        {
+            parents[e.Id] = e.Parent;
+            if (string.Equals(e.Name, "pool-helper.exe", StringComparison.OrdinalIgnoreCase)) found.Add(e.Id);
+        }
+        CloseHandle(snap);
+        for (bool grew = true; grew; )
+        {
+            grew = false;
+            foreach (var p in parents) if (found.Contains(p.Value) && found.Add(p.Key)) grew = true;
+        }
+        return found;
+    }
+
+    static void Gpu(PerformanceCounterCategory category, Dictionary<string, CounterSample> before, HashSet<int> pool, out double all, out double own)
+    {
+        // A GPU has several engines. The busiest one says how busy it is, as in the Task Manager.
+        var engines = new Dictionary<string, double[]>();
+        var now = new Dictionary<string, CounterSample>();
+        var data = category.ReadCategory()["Utilization Percentage"];
+        if (data != null)
+            foreach (InstanceData d in data.Values)
+            {
+                now[d.InstanceName] = d.Sample;
+                CounterSample old;
+                if (!before.TryGetValue(d.InstanceName, out old)) continue;
+                float v = CounterSample.Calculate(old, d.Sample);
+                if (v <= 0) continue;
+                string[] part = d.InstanceName.Split(new[] { '_' }, 3);  // pid_123_luid_..._engtype_3D
+                double[] sum;
+                if (!engines.TryGetValue(part[2], out sum)) engines[part[2]] = sum = new double[2];
+                sum[0] += v;
+                if (pool.Contains(int.Parse(part[1]))) sum[1] += v;
+            }
+        before.Clear();
+        foreach (var n in now) before[n.Key] = n.Value;
+        all = own = 0;
+        double user = 0;
+        foreach (var s in engines.Values) { all = Math.Max(all, s[0]); user = Math.Max(user, s[0] - s[1]); }
+        all = Math.Min(100, all);
+        own = Math.Max(0, all - user);
+    }
+
+    static ulong ProcessTime(int id)
+    {
+        IntPtr p = OpenProcess(0x1000, false, id);
+        if (p == IntPtr.Zero) return 0;
+        long made, ended, kernel, user;
+        bool ok = GetProcessTimes(p, out made, out ended, out kernel, out user);
+        CloseHandle(p);
+        return ok ? (ulong)(kernel + user) : 0;
+    }
+
+    static void SystemTimes(out ulong idle, out ulong all)
+    {
+        long i, k, u;
+        GetSystemTimes(out i, out k, out u);
+        idle = (ulong)i;
+        all = (ulong)(k + u);  // kernel time includes idle time
+    }
+
+    // ---- sheet --------------------------------------------------------------------------------------------
+
+    static int Sheet(string path, int cell, int columns, string[] pictures)
+    {
+        int count = 0;
+        foreach (string file in pictures)
+            using (var p = Image.FromFile(file))
+            {
+                if (p.Width != cell || p.Height % cell != 0) throw new Exception(file + " is " + p.Width + " x " + p.Height + ", not a column of " + cell);
+                count += p.Height / cell;
+            }
+        int rows = (count + columns - 1) / columns, i = 0;
+        using (var sheet = new Bitmap(cell * columns, cell * rows, PixelFormat.Format24bppRgb))
+        using (var g = Graphics.FromImage(sheet))
+        {
+            foreach (string file in pictures)
+                using (var p = Image.FromFile(file))
+                    for (int y = 0; y < p.Height; y += cell, i++)
+                        g.DrawImage(p, new Rectangle(i % columns * cell, i / columns * cell, cell, cell), 0, y, cell, cell, GraphicsUnit.Pixel);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+            sheet.Save(path, ImageFormat.Png);
+        }
+        return 0;
+    }
+
+    // ---- Windows ------------------------------------------------------------------------------------------
+
+    [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int Length; public IntPtr Descriptor; public int Inherit; }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO
+    {
+        public int Size; public string Reserved, Desktop, Title;
+        public int X, Y, XSize, YSize, XChars, YChars, Fill, Flags;
+        public short Show, Reserved2; public IntPtr Reserved3, StdInput, StdOutput, StdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long ProcessTime, JobTime; public uint LimitFlags; public UIntPtr MinSet, MaxSet;
+        public uint ActiveProcesses; public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION Basic;
+        public ulong Io1, Io2, Io3, Io4, Io5, Io6;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MEMORYSTATUSEX { public int Length; public uint Load; public ulong TotalPhys, AvailPhys, TotalPage, AvailPage, TotalVirtual, AvailVirtual, AvailExtended; }
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public int Size; public uint Time; }
+    [StructLayout(LayoutKind.Sequential)] struct SYSTEM_POWER_STATUS { public byte Ac, Flag, Percent, Saver; public int Life, FullLife; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32
+    {
+        public int Size, Usage, Id; public IntPtr Heap; public int Module, Threads, Parent, Priority, Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+    }
+
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr security, string name);
+    [DllImport("kernel32", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int what, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int size);
+    [DllImport("kernel32", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int what, IntPtr info, int size, IntPtr used);
+    [DllImport("kernel32", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32")] static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32")] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+    [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32")] static extern IntPtr OpenProcess(int access, bool inherit, int id);
+    [DllImport("kernel32")] static extern bool GetProcessTimes(IntPtr p, out long made, out long ended, out long kernel, out long user);
+    [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [DllImport("kernel32")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
+    [DllImport("kernel32")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+    [DllImport("kernel32")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, int id);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, EntryPoint = "Process32FirstW")] static extern bool Process32First(IntPtr snap, ref PROCESSENTRY32 e);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, EntryPoint = "Process32NextW")] static extern bool Process32Next(IntPtr snap, ref PROCESSENTRY32 e);
+    [DllImport("kernel32", SetLastError = true)] static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write, ref SECURITY_ATTRIBUTES security, int size);
+    [DllImport("kernel32")] static extern bool SetHandleInformation(SafeFileHandle handle, int mask, int flags);
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFile(string name, uint access, int share, ref SECURITY_ATTRIBUTES security, int how, int flags, IntPtr template);
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcess(string app, StringBuilder line, IntPtr ps, IntPtr ts, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO start, out PROCESS_INFORMATION child);
+    [DllImport("ntdll")] static extern int NtSuspendProcess(IntPtr process);
+    [DllImport("ntdll")] static extern int NtResumeProcess(IntPtr process);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int MessageBox(IntPtr window, string text, string title, int kind);
+    [DllImport("user32")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    [DllImport("user32", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateDesktop(string name, string device, IntPtr mode, int flags, uint access, IntPtr security);
+    [DllImport("shell32")] static extern int SHQueryUserNotificationState(out int state);
+}

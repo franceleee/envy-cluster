@@ -161,7 +161,8 @@ static class SshUseLog
             if (m.Success) { script = m.Groups[1].Value; break; }
         }
 
-        string kind = tool == "ssh" && !HasCommand(ssh.Line) ? "interactive" : Kind(tool, command, script);
+        // The Envy Pool tunnel and the start of the pool on the worker. It stays open for hours, so it is no measure of work.
+        string kind = Has(ssh.Line, @"-L\s+127\.0\.0\.1:4770\d:|/tn\b.*Envy Pool") ? "pool link" : tool == "ssh" && !HasCommand(ssh.Line) ? "interactive" : Kind(tool, command, script);
 
         // Project: the command first, then the callers, then the folder it was run from.
         var places = new List<string> { command };

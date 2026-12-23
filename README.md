@@ -23,7 +23,56 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\worker-run.ps1 "<command>"` — Run any PowerShell command on `HP-ENVY-4700U`.
 - `.\worker-sync.ps1` — Fast-sync `Phloem-v2-rebuild` to the worker (skips `target\` and `.godot\`).
 - `.\worker-check.ps1` — Sync code, run Rust build + tests + Godot headless `verify_demo.gd` on the worker, and pull `worker_demo.png` back.
-- `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously.
+- `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously. `pool.ps1 shots` does this better.
+
+## Envy Pool (`pool`)
+Hand in work, and the pool picks the laptop for each piece. Open **Envy Pool** from the desktop of `HP-ENVY` to see who does what, or use the command line:
+
+- `.\pool.ps1 shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, split over the PCs and put together in `scratch\all23.png`.
+- `.\pool.ps1`: who is there and what is running.
+- `.\pool.ps1 off worker` / `on worker`: stop or resume giving a PC jobs.
+- `.\pool.ps1 cancel 12`, `.\pool.ps1 stop`
+
+**What it may use of a PC** (the rules are in `pool/lib/pool/policy.ex`):
+
+| The PC is | The pool takes |
+|---|---|
+| untouched for 2 minutes | all threads but one |
+| in use | half the threads, below normal priority |
+| running something full screen, or in heavy use for 6 seconds | nothing, running jobs are paused |
+| on battery | nothing, running jobs are paused |
+
+1.5 GB of memory always stays free. The pool's own load does not count as use. A job that stays paused for a minute starts again on another PC, if one has room.
+
+**When something breaks:** the tasks of a PC that drops out go back in the queue: at once if its program crashes or the connection closes, after about 15 seconds if it goes silent, as in sleep. If the service on `HP-ENVY` stops, the queue is still on disk, and it goes on after a restart. A task that fails is tried once more, on the other PC if possible.
+
+**Is it faster?** Measured on 2026-12-23, against `tools\shots.ps1` on `HP-ENVY` alone:
+
+| Shots | One PC | Pool |
+|---|---|---|
+| 28 | 4.7 s | 4 to 5 s |
+| 280 | 35.7 s | 19 to 21 s |
+
+So it pays for large batches. A task has to take much longer than starting its program, which is why a task here makes 20 shots.
+
+**A new kind of task** is a file in `pool/tasks`, see `godot-shots.json`:
+- `files`: what to copy from the project. Tasks work on a copy from the moment the batch was handed in, so you can go on editing. Only files a PC does not have yet are sent.
+- `run`: the program and its arguments. `{files}` is that copy, `{out}` the folder whose contents are sent back, `{items}` or `{item}` what to do, `{tool:godot}` a program from `cluster.json`, other names come from `params`.
+- `needs`: `cores` (threads), `ram_mb` and `gpu`. `per_task`: items per task. `timeout_s`: time paused does not count.
+- `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway.
+- `finish` and `result`: the command that puts everything together on `HP-ENVY`, and where the result goes.
+
+Then run `.\pool\install.ps1` to install it. `pool.ps1` only has a command for `shots` so far.
+
+**How it works**
+- `pool/lib` is one Elixir program on both PCs. `HP-ENVY` also has the queue, the dashboard and the connections (`link.ex`).
+- The PCs talk through an SSH tunnel with the existing key. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
+- `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. If the pool dies, Windows ends the jobs with it.
+- `.\pool\install.ps1` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Uninstall` removes it. Elixir is only on the worker, in `E:\dev\toolchains`; the build brings its own Erlang.
+- Nothing starts with Windows. Starting the pool on `HP-ENVY` starts it on the worker, through a scheduled task without a schedule. Someone must be signed in there. The worker's part ends by itself 5 minutes after `HP-ENVY` is gone.
+- Logs are in `logs\pool.log`. In SSH Usage the tunnel is listed as "Envy Pool link" under automatic check-ins. The pool's work itself is not counted there.
+
+**Adding the desktop:** give it SSH as `ssh desktop`, fill in its `cluster.json` entry with `"status": "online"`, and extend `install.ps1`, which only knows the two laptops now.
 
 ## Is it being used? (`ssh-usage`)
 Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup was used today, shows real work per day, and lists every connection. A new connection from `HP-ENVY` shows up within seconds and is confirmed from the worker's log about 20 seconds later.

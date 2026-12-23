@@ -1,6 +1,11 @@
 {
   "cluster_name": "envy-cluster",
   "dev_root": "E:\\dev",
+  "pool": {
+    "main": "main",
+    "web_port": 4747,
+    "tools": { "godot": "E:/dev/toolchains/godot/*/Godot_*_console.exe" }
+  },
   "nodes": [
     {
       "alias": "main",
@@ -11,7 +16,8 @@
       "cpu": "AMD Ryzen 5 5625U (6C/12T)",
       "ram_gb": 32,
       "gpu": "AMD Radeon Vega 7 (iGPU)",
-      "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"]
+      "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"],
+      "pool": { "port": 47700, "gpu_slots": 2 }
     },
     {
       "alias": "worker",
@@ -22,7 +28,8 @@
       "cpu": "AMD Ryzen 7 4700U (8C/8T)",
       "ram_gb": 16,
       "gpu": "AMD Radeon Vega 7 (iGPU)",
-      "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"]
+      "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"],
+      "pool": { "port": 47701, "gpu_slots": 2 }
     },
     {
       "alias": "desktop",
@@ -33,7 +40,8 @@
       "cpu": "Desktop CPU",
       "ram_gb": 0,
       "gpu": "NVIDIA RTX 2080 Ti (11 GB VRAM)",
-      "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"]
+      "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"],
+      "pool": { "port": 47702, "gpu_slots": 1 }
     }
   ]
 }

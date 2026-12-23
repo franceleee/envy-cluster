@@ -1,0 +1,14 @@
+{
+  "name": "godot-shots",
+  "about": "Phloem contact sheet: Godot screenshots, put together at the end. An item is a plant and a day, such as ceiba_pentandra@1460. Starting Godot takes 15 times as long as one shot, so a task makes 20.",
+  "params": { "cell": null, "columns": null, "options": [] },
+  "files": ["godot_demo/**", "frameworks/**", "plants/**", "target/debug/phloem_gdext.dll"],
+  "run": ["{tool:godot}", "--path", "{files}/godot_demo", "--script", "res://tests/shots.gd", "--", "{out}/shot.png", "{cell}", "1", "{options}", "{items}"],
+  "needs": { "cores": 2, "ram_mb": 1000, "gpu": true },
+  "per_task": 20,
+  "timeout_s": 300,
+  "expect": ["shot.png"],
+  "fail_on": ["SCRIPT ERROR", "SHADER ERROR", "Parse Error"],
+  "finish": ["{helper}", "sheet", "{result}", "{cell}", "{columns}", "{outputs}"],
+  "result": "{project}/scratch/{name}.png"
+}
