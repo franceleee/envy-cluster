@@ -110,13 +110,15 @@ defmodule Pool.Link do
 
   defp join(s) do
     if Node.connect(s.node) == true do
+      local = Pool.Host.version()
+
       case version(s.node) do
-        v when v == unquote(Mix.Project.config()[:version]) ->
+        ^local ->
           {:noreply, %{s | mine: true}}
 
         other ->
           # Newer than this or older: they would misunderstand each other.
-          say(s, "has version #{other || "0.1"}, this PC #{Pool.Host.version()}: run install.ps1")
+          say(s, "has version #{other || "0.1"}, this PC #{local}: run install.ps1")
           Node.disconnect(s.node)
           again(s)
       end

@@ -31,8 +31,9 @@ function Set-PoolPath([string]$Folder, [bool]$There) {
 if ($OnThisPc) {
     $root = $OnThisPc
     Stop-ScheduledTask $task -ErrorAction SilentlyContinue
-    # Only the pool's own programs: those that run from its folder.
+    # Only the pool's own programs: those that run from its folder, plus any orphaned pool SSH tunnels.
     Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '127\.0\.0\.1:4770\d:127\.0\.0\.1:4770\d' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 800
     if ($Uninstall) {
         Unregister-ScheduledTask $task -Confirm:$false -ErrorAction SilentlyContinue
