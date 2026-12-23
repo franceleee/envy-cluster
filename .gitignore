@@ -3,3 +3,12 @@
 worker-env.json
 pool/release/
 *invitation*.json
+__pycache__/
+*.pyc
+battery-guard/.venv/
+battery-guard/logs/
+battery-guard/config.local.json
+battery-guard/tinytuya.json
+battery-guard/devices.json
+battery-guard/snapshot.json
+battery-guard/tuya-raw.json

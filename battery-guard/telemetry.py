@@ -1,0 +1,230 @@
+"""Real Windows battery telemetry (root/wmi + Win32_Battery) and CPU load sampler."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+from typing import Optional
+
+
+@dataclass
+class BatteryTelemetry:
+    timestamp: float
+    remaining_mwh: Optional[int]
+    full_charge_mwh: Optional[int]
+    designed_mwh: Optional[int]
+    real_pct: Optional[float]
+    os_pct: Optional[float]
+    effective_pct: Optional[float]
+    voltage_mv: Optional[int]
+    power_online: Optional[bool]
+    charging: Optional[bool]
+    discharging: Optional[bool]
+    charge_rate_mw: Optional[int]
+    discharge_rate_mw: Optional[int]
+    health_pct: Optional[float]
+    source: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+_WMI_PS_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$bs = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus | Select-Object -First 1
+$bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
+$sd = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -First 1
+$wb = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
+[PSCustomObject]@{
+  RemainingCapacity = if ($bs) { $bs.RemainingCapacity } else { $null }
+  FullChargedCapacity = if ($bf) { $bf.FullChargedCapacity } else { $null }
+  DesignedCapacity = if ($sd) { $sd.DesignedCapacity } else { $null }
+  Voltage = if ($bs) { $bs.Voltage } else { $null }
+  PowerOnline = if ($bs) { $bs.PowerOnline } else { $null }
+  Charging = if ($bs) { $bs.Charging } else { $null }
+  Discharging = if ($bs) { $bs.Discharging } else { $null }
+  ChargeRate = if ($bs) { $bs.ChargeRate } else { $null }
+  DischargeRate = if ($bs) { $bs.DischargeRate } else { $null }
+  OsPct = if ($wb) { $wb.EstimatedChargeRemaining } else { $null }
+  Win32Status = if ($wb) { $wb.BatteryStatus } else { $null }
+} | ConvertTo-Json -Compress
+""".strip()
+
+
+def _clean_rate(val: object) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    # Windows reports 0x80000000 (-2147483648) when rate is unknown.
+    if num < 0 or num >= 0x7FFFFFFF:
+        return None
+    return num
+
+
+def _clean_positive_int(val: object) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def parse_wmi_payload(payload: dict, now: Optional[float] = None) -> BatteryTelemetry:
+    ts = time.time() if now is None else now
+    rem = _clean_positive_int(payload.get("RemainingCapacity"))
+    full = _clean_positive_int(payload.get("FullChargedCapacity"))
+    designed = _clean_positive_int(payload.get("DesignedCapacity"))
+    voltage = _clean_positive_int(payload.get("Voltage"))
+
+    os_pct_raw = payload.get("OsPct")
+    os_pct = float(os_pct_raw) if os_pct_raw is not None else None
+
+    real_pct: Optional[float] = None
+    if rem is not None and full is not None and full > 0:
+        real_pct = round(min(100.0, max(0.0, (rem / full) * 100.0)), 2)
+
+    health_pct: Optional[float] = None
+    if full is not None and designed is not None and designed > 0:
+        health_pct = round((full / designed) * 100.0, 2)
+
+    if real_pct is not None:
+        effective_pct = real_pct
+        source = "wmi_mwh"
+    elif os_pct is not None:
+        effective_pct = os_pct
+        source = "win32_battery"
+    else:
+        effective_pct = None
+        source = "unavailable"
+
+    power_online = payload.get("PowerOnline")
+    if power_online is None and payload.get("Win32Status") is not None:
+        # Win32_Battery BatteryStatus: 1 = discharging, 2 = AC online, 6-9 = charging
+        power_online = int(payload["Win32Status"]) != 1
+
+    return BatteryTelemetry(
+        timestamp=ts,
+        remaining_mwh=rem,
+        full_charge_mwh=full,
+        designed_mwh=designed,
+        real_pct=real_pct,
+        os_pct=os_pct,
+        effective_pct=effective_pct,
+        voltage_mv=voltage,
+        power_online=bool(power_online) if power_online is not None else None,
+        charging=bool(payload["Charging"]) if payload.get("Charging") is not None else None,
+        discharging=bool(payload["Discharging"]) if payload.get("Discharging") is not None else None,
+        charge_rate_mw=_clean_rate(payload.get("ChargeRate")),
+        discharge_rate_mw=_clean_rate(payload.get("DischargeRate")),
+        health_pct=health_pct,
+        source=source,
+    )
+
+
+def read_battery_local(timeout: float = 10.0) -> BatteryTelemetry:
+    """Query local Windows WMI battery classes."""
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _WMI_PS_SCRIPT,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"WMI query failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    data = json.loads(proc.stdout.strip())
+    return parse_wmi_payload(data)
+
+
+def read_battery_ssh(ssh_alias: str, timeout: float = 12.0) -> BatteryTelemetry:
+    """Query remote Windows laptop WMI battery classes over SSH."""
+    encoded_cmd = _WMI_PS_SCRIPT.replace("\n", "; ")
+    proc = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            ssh_alias,
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            encoded_cmd,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(
+            f"Remote WMI query on '{ssh_alias}' failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    # Grab last JSON line in case SSH printed a banner/warning to stdout.
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError(f"No JSON telemetry from '{ssh_alias}': {proc.stdout.strip()}")
+    data = json.loads(lines[-1])
+    return parse_wmi_payload(data)
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def _filetime_to_int(ft: _FILETIME) -> int:
+    return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+
+class CpuLoadSampler:
+    """Zero-dependency Windows CPU utilization sampler via GetSystemTimes."""
+
+    def __init__(self) -> None:
+        self._last_idle: Optional[int] = None
+        self._last_kernel: Optional[int] = None
+        self._last_user: Optional[int] = None
+
+    def _read_times(self) -> tuple[int, int, int]:
+        idle = _FILETIME()
+        kernel = _FILETIME()
+        user = _FILETIME()
+        ok = ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        )
+        if not ok:
+            raise OSError("GetSystemTimes failed")
+        return _filetime_to_int(idle), _filetime_to_int(kernel), _filetime_to_int(user)
+
+    def sample(self, blocking_initial_seconds: float = 0.5) -> float:
+        """Return total CPU usage percentage (0.0 - 100.0) since the last call."""
+        if self._last_idle is None:
+            self._last_idle, self._last_kernel, self._last_user = self._read_times()
+            time.sleep(blocking_initial_seconds)
+
+        idle, kernel, user = self._read_times()
+        d_idle = idle - self._last_idle
+        d_kernel = kernel - self._last_kernel
+        d_user = user - self._last_user
+        self._last_idle, self._last_kernel, self._last_user = idle, kernel, user
+
+        total = d_kernel + d_user
+        if total <= 0:
+            return 0.0
+        busy = max(0, total - d_idle)
+        return round(min(100.0, (busy / total) * 100.0), 1)
