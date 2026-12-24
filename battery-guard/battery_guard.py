@@ -462,7 +462,9 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             )
             t.start()
 
-        web_port = int(cfg.get("dashboard", {}).get("port", 4757))
+        dash_cfg = cfg.get("dashboard", {})
+        web_port = int(dash_cfg.get("port", 4757))
+        web_bind = str(dash_cfg.get("bind", "127.0.0.1"))
         start_dashboard_server(
             cfg_path=cfg_path,
             heartbeat_path=HEARTBEAT_PATH,
@@ -470,6 +472,7 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             save_override_fn=save_override,
             set_band_fn=set_charge_band,
             port=web_port,
+            host=web_bind,
         )
 
     if monitor_only:

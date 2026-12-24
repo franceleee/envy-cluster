@@ -486,8 +486,9 @@ def start_dashboard_server(
     save_override_fn: Callable[[str, Any], None],
     set_band_fn: Callable[[Path, float, float], int],
     port: int = 4757,
+    host: str = "127.0.0.1",
 ) -> Optional[ThreadingHTTPServer]:
-    """Start a local-only (127.0.0.1) background HTTP server for the Battery Guard dashboard."""
+    """Start a background HTTP server for the Battery Monitor dashboard."""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -568,12 +569,12 @@ def start_dashboard_server(
                 self._send_json(400, {"error": str(exc)})
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        server = ThreadingHTTPServer((host, port), Handler)
     except OSError as exc:
-        log.warning("Could not bind local dashboard on 127.0.0.1:%d (%s)", port, exc)
+        log.warning("Could not bind dashboard on %s:%d (%s)", host, port, exc)
         return None
 
     thread = threading.Thread(target=server.serve_forever, name="battery-guard-web", daemon=True)
     thread.start()
-    log.info("Local dashboard listening at http://127.0.0.1:%d/", port)
+    log.info("Dashboard listening at http://%s:%d/", host, port)
     return server

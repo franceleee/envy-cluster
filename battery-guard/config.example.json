@@ -40,6 +40,7 @@
     "countdown_refresh_seconds": 600
   },
   "dashboard": {
+    "bind": "0.0.0.0",
     "port": 4757
   },
   "baseline": {
