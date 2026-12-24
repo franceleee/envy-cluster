@@ -26,7 +26,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Battery Monitor — Envy Cluster</title>
+<title>Battery Monitor</title>
 <style>
   :root {
     --bg: #0d1117; --card: #161b22; --line: #30363d; --ink: #e6edf3; --soft: #8b949e;
@@ -34,23 +34,27 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   * { box-sizing: border-box; margin: 0; }
   body { background: var(--bg); color: var(--ink); font: 14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; padding: 24px; }
-  main { max-width: 1140px; margin: 0 auto; display: grid; gap: 18px; }
-  header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; }
-  h1 { font-size: 22px; font-weight: 600; }
+  main { max-width: 1100px; margin: 0 auto; display: grid; gap: 18px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+  .brand { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
   h2 { font-size: 15px; font-weight: 600; margin-bottom: 10px; }
   .soft { color: var(--soft); font-size: 13px; }
-  .fleet { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
-  .host-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; cursor: pointer; transition: border-color .15s, background .15s; }
-  .host-card:hover { border-color: var(--blue); }
-  .host-card.active { border-color: var(--blue); background: #192231; box-shadow: 0 0 0 1px rgba(88,166,255,.35); }
-  .host-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
-  .host-name { font-size: 15px; font-weight: 600; }
-  .host-stats { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; }
-  .host-pct { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tabs { display: inline-flex; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 4px; }
+  .tab { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--soft); font-size: 13px; font-weight: 600; cursor: pointer; transition: all .15s; }
+  .tab:hover { color: var(--ink); background: rgba(255,255,255,.04); }
+  .tab.active { background: #1f6feb; color: #fff; border-color: #388bfd; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.green { background: var(--green); }
+  .dot.amber { background: var(--amber); }
+  .dot.red { background: var(--red); }
+  .tab.active .dot.green { background: #7ee787; }
+  .subhead { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .active-title { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
   .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-  .kpi { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 4px 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .kpi { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
   .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
   .on { background: rgba(63,185,80,.18); color: var(--green); }
   .off { background: rgba(210,153,34,.18); color: var(--amber); }
@@ -67,28 +71,33 @@ DASHBOARD_HTML = r"""<!doctype html>
   input[type=number] { width: 72px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; }
   textarea { width: 100%; min-height: 110px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: 12px/1.4 Consolas,monospace; resize: vertical; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
   th { color: var(--soft); font-weight: 500; }
   svg { width: 100%; height: 230px; display: block; }
+  .legend { display: inline-flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--soft); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swatch.box { height: 10px; opacity: .35; }
   .msg { font-size: 13px; color: var(--green); min-height: 1.2em; }
   .err { color: var(--red); }
   .tip { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; margin-left: 5px; border-radius: 50%; background: #21262d; border: 1px solid var(--line); color: var(--soft); font-size: 11px; font-weight: 700; cursor: help; vertical-align: middle; user-select: none; }
   .tip:hover, .tip.open { color: var(--blue); border-color: var(--blue); }
   .tip .tip-box { display: none; position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: 260px; padding: 8px 10px; border-radius: 8px; background: #1f242d; border: 1px solid var(--blue); color: var(--ink); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; z-index: 50; box-shadow: 0 8px 24px rgba(0,0,0,.45); white-space: normal; }
   .tip:hover .tip-box, .tip.open .tip-box { display: block; }
-  .stat-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; align-items: center; }
-  .stat-chip { display: inline-flex; align-items: center; gap: 2px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--soft); }
+  .stat-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .stat-chip { display: inline-flex; align-items: center; gap: 2px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--soft); }
   .stat-chip b { color: var(--ink); font-weight: 600; margin-right: 2px; }
 </style>
 </head>
 <body>
 <main>
-  <header>
-    <div>
-      <h1>Battery Monitor <span id="host" class="soft"></span> <span id="mode-pill" class="pill info" style="display:none">MONITOR ONLY</span></h1>
-      <div class="stat-bar" id="subtitle">Loading telemetry...</div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Battery Monitor</h1>
+      <nav id="tabs" class="tabs" aria-label="Select laptop"></nav>
     </div>
     <div class="row">
+      <span id="mode-pill" class="pill info" style="display:none">MONITOR ONLY</span>
       <button onclick="refresh()">Refresh</button>
       <span id="plug-buttons" class="row" style="display:none">
         <button class="primary" onclick="post('/api/override', {mode:'force_on'})">Plug ON</button>
@@ -99,7 +108,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </header>
 
-  <section id="fleet" class="fleet"></section>
+  <section class="subhead">
+    <div class="active-title">
+      <span id="host">Loading...</span>
+      <span id="status-badge"></span>
+    </div>
+    <div class="stat-bar" id="subtitle"></div>
+  </section>
 
   <div id="cal-banner" class="banner" style="display:none">
     <div>
@@ -111,12 +126,12 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <div class="grid">
     <div class="card">
-      <div class="soft">Battery Charge (Real mWh) <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
+      <div class="soft">Battery Charge <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
       <div class="kpi" id="k-pct">--</div>
       <div class="soft" id="k-mwh">--</div>
     </div>
     <div class="card">
-      <div class="soft">Pack Health (vs. Design) <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current FullChargeCapacity divided by factory design capacity. Note: HP Adaptive Battery Optimizer can lower reported full capacity slightly while active to protect cells.</span></span></div>
+      <div class="soft">Pack Health <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current FullChargeCapacity divided by factory design capacity. Note: HP Adaptive Battery Optimizer can lower reported full capacity slightly while active to protect cells.</span></span></div>
       <div class="kpi" id="k-health">--</div>
       <div class="soft" id="k-cycles">--</div>
     </div>
@@ -126,16 +141,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="soft" id="k-volt">--</div>
     </div>
     <div class="card">
-      <div class="soft" id="k-fourth-label">24h Activity &amp; Voltage <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>24h Activity:</b> Shows Equivalent Full Cycles discharged in the last 24h, % of time on AC power, and min/avg/max pack voltage across tracked history.</span></span></div>
+      <div class="soft" id="k-fourth-label">24h Activity <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>24h Activity:</b> Equivalent Full Cycles discharged in the last 24h and the min–max pack voltage range across tracked history.</span></span></div>
       <div class="kpi" id="k-eff">--</div>
       <div class="soft" id="k-proj">--</div>
     </div>
   </div>
 
   <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-      <h2 style="margin:0" id="chart-title">Charge % &amp; Pack Voltage History</h2>
-      <div class="soft" id="chart-meta"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <h2 style="margin:0" id="chart-title">Charge &amp; Pack Voltage History</h2>
+      <div class="legend" id="chart-legend">
+        <span><i class="swatch" style="background:#58a6ff"></i>Charge %</span>
+        <span><i class="swatch" style="background:#d29922"></i>Pack Voltage (V)</span>
+        <span><i class="swatch box" style="background:#3fb950"></i>AC Online</span>
+      </div>
     </div>
     <svg id="chart" viewBox="0 0 1000 230" preserveAspectRatio="none"></svg>
   </div>
@@ -157,7 +176,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
 
     <div class="card">
-      <h2 id="hp-title">Paste HP Battery Check Snapshot <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>HP Battery Check &amp; BMS:</b> Paste the report from HP Support Assistant anytime to log pack Temperature (°C), hardware Cycle Count, Current (mA), Design Capacity, and Full Charge Capacity for the selected laptop.</span></span></h2>
+      <h2 id="hp-title">HP Battery Check Snapshot <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>HP Battery Check &amp; BMS:</b> Paste the report from HP Support Assistant anytime to log pack Temperature (°C), hardware Cycle Count, Current (mA), Design Capacity, and Full Charge Capacity for this laptop.</span></span></h2>
       <textarea id="hp-text" placeholder="Paste your HP Battery Check text here (Cycle count, Temperature, Current, Full Charge Capacity...)"></textarea>
       <div class="row" style="margin-top:8px;justify-content:space-between">
         <span class="soft" id="empirical-note"></span>
@@ -176,7 +195,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <h2 id="hp-table-title">HP Battery Checks &amp; Calibrations</h2>
+    <h2 id="hp-table-title">HP Battery Checks</h2>
     <table>
       <thead><tr><th>Time</th><th>Cycles</th><th>Temp</th><th>Full mWh</th><th>Design mWh</th><th>Current</th><th>Adaptive Optimizer</th></tr></thead>
       <tbody id="tbl-hp"></tbody>
@@ -184,7 +203,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   </div>
 </main>
 <script>
-let selectedHost = 'local';
+const hashHost = (location.hash || '').replace(/^#/, '').trim();
+let selectedHost = hashHost || sessionStorage.getItem('bm_host') || 'local';
 let bandLoaded = false;
 
 function toggleTip(ev, el) {
@@ -202,6 +222,9 @@ function tipHtml(text) {
 
 function selectHost(id) {
   selectedHost = id;
+  sessionStorage.setItem('bm_host', id);
+  history.replaceState(null, '', '#' + id);
+  document.getElementById('hp-msg').textContent = '';
   refresh();
 }
 
@@ -240,40 +263,21 @@ async function saveHp() {
     });
     const d = await r.json();
     if (!r.ok) { msg.className = 'msg err'; msg.textContent = d.error || 'Parse failed'; return; }
-    msg.textContent = `Saved HP check (${selectedHost}): cycles=${d.entry.cycle_count ?? '?'}, temp=${d.entry.temp_c ?? '?'}°C, full=${d.entry.full_charge_mwh ?? '?'} mWh`;
+    msg.textContent = `Saved HP check: cycles=${d.entry.cycle_count ?? '?'}, temp=${d.entry.temp_c ?? '?'}°C, full=${d.entry.full_charge_mwh ?? '?'} mWh`;
     document.getElementById('hp-text').value = '';
     refresh();
   } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
 }
 
-function renderFleet(hosts) {
-  const el = document.getElementById('fleet');
+function renderTabs(hosts) {
+  const el = document.getElementById('tabs');
   if (!hosts || hosts.length <= 1) { el.style.display = 'none'; return; }
-  el.style.display = 'grid';
+  el.style.display = 'inline-flex';
   el.innerHTML = hosts.map(h => {
     const t = h.telemetry || {};
     const active = h.id === selectedHost ? 'active' : '';
-    const online = h.online !== false;
-    const acPill = !online
-      ? '<span class="pill err-pill">OFFLINE</span>'
-      : (t.charging ? '<span class="pill on">CHARGING</span>'
-        : (t.power_online ? '<span class="pill info">AC ONLINE</span>' : '<span class="pill off">BATTERY</span>'));
-    const pct = t.effective_pct != null ? `${t.effective_pct.toFixed(1)}%` : '--';
-    const health = h.health_pct != null ? `${h.health_pct.toFixed(1)}% health` : (t.full_charge_mwh ? `${t.full_charge_mwh.toLocaleString()} mWh full` : '--');
-    const volt = t.voltage_mv ? `${t.voltage_mv.toLocaleString()} mV` : '-- mV';
-    const floatV = h.voltage_float_avg_mv ? ` · float ${h.voltage_float_avg_mv.toLocaleString()} mV` : '';
-    return `
-      <div class="host-card ${active}" onclick="selectHost('${h.id}')">
-        <div class="host-top">
-          <span class="host-name">${h.name}</span>
-          ${acPill}
-        </div>
-        <div class="host-stats">
-          <span class="host-pct">${pct}</span>
-          <span class="soft">${health} · ${volt}${floatV}</span>
-        </div>
-        <div class="soft" style="margin-top:4px">${t.remaining_mwh ? `${t.remaining_mwh.toLocaleString()} / ${t.full_charge_mwh.toLocaleString()} mWh` : (h.error || 'Waiting for first sample...')} · 24h: ${h.efc_24h ?? 0} EFC</div>
-      </div>`;
+    const dotCls = h.online === false ? 'red' : (t.power_online ? 'green' : 'amber');
+    return `<button type="button" class="tab ${active}" onclick="selectHost('${h.id}')"><span class="dot ${dotCls}"></span>${h.name}</button>`;
   }).join('');
 }
 
@@ -296,7 +300,6 @@ function renderChart(pts, band, monitorOnly) {
     out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
     out += `<text x="6" y="${yg+4}" fill="#8b949e" font-size="11">${g}%</text>`;
   }
-  // AC / Plug ON shading
   for (let i = 0; i < pts.length - 1; i++) {
     const shaded = monitorOnly ? pts[i].ac : pts[i].plug;
     if (shaded) {
@@ -304,7 +307,6 @@ function renderChart(pts, band, monitorOnly) {
       out += `<rect x="${x1}" y="${padT}" width="${Math.max(1, x2 - x1)}" height="${ch}" fill="rgba(63,185,80,0.08)" />`;
     }
   }
-  // Voltage polyline (amber, right axis)
   const mvs = pts.map(p => p.mv).filter(v => v != null && v > 0);
   if (mvs.length >= 2) {
     const vMin = Math.floor((Math.min(...mvs) - 150) / 100) * 100;
@@ -315,7 +317,6 @@ function renderChart(pts, band, monitorOnly) {
     out += `<text x="${W-padR+5}" y="${padT+8}" fill="#d29922" font-size="10">${(vMax/1000).toFixed(1)}V</text>`;
     out += `<text x="${W-padR+5}" y="${padT+ch}" fill="#d29922" font-size="10">${(vMin/1000).toFixed(1)}V</text>`;
   }
-  // Battery % polyline (blue, left axis)
   const path = pts.filter(p => p.pct != null).map(p => `${x(p.ts).toFixed(1)},${y(p.pct).toFixed(1)}`).join(' ');
   out += `<polyline fill="none" stroke="#58a6ff" stroke-width="2.2" points="${path}" />`;
   const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
@@ -327,15 +328,26 @@ function renderChart(pts, band, monitorOnly) {
 async function refresh() {
   const r = await fetch(`/api/dashboard?host=${encodeURIComponent(selectedHost)}`);
   const d = await r.json();
+  const hosts = d.hosts || [];
+  if (hosts.length && !hosts.some(h => h.id === selectedHost)) {
+    selectedHost = hosts[0].id;
+  }
   const hb = d.heartbeat || {};
   const t = hb.telemetry || {};
   const m = d.metrics || {};
   const monitorOnly = Boolean(m.monitor_only);
-  const hostLabel = hb.host || selectedHost;
+  const hostLabel = hb.host || (hosts.find(h => h.id === selectedHost)?.name) || selectedHost;
+  const online = hb.online !== false;
 
-  renderFleet(d.hosts || []);
+  renderTabs(hosts);
+  document.title = `Battery Monitor — ${hostLabel}`;
 
-  document.getElementById('host').textContent = `(${hostLabel})`;
+  document.getElementById('host').textContent = hostLabel;
+  document.getElementById('status-badge').innerHTML = !online
+    ? '<span class="pill err-pill">OFFLINE</span>'
+    : (t.charging ? '<span class="pill on">CHARGING</span>'
+      : (t.power_online ? '<span class="pill info">AC BYPASS</span>' : '<span class="pill off">ON BATTERY</span>'));
+
   document.getElementById('mode-pill').style.display = monitorOnly ? 'inline-block' : 'none';
   document.getElementById('plug-buttons').style.display = monitorOnly ? 'none' : 'flex';
   document.getElementById('plug-controls-card').style.display = monitorOnly ? 'none' : 'block';
@@ -352,32 +364,28 @@ async function refresh() {
       `<span class="stat-chip"><b>${m.band.low_pct}%–${m.band.high_pct}%</b> band</span>`,
       `<span class="stat-chip"><b>${m.toggles_24h}</b> toggles/24h</span>`,
       `<span class="stat-chip"><b>${m.efc_24h ?? 0}</b> EFC (24h)</span>`,
-      `<span class="stat-chip"><b>${m.workload_override_pct_24h}%</b> CPU override</span>`,
-      `<span class="stat-chip"><b>${m.samples_total}</b> samples (${m.span_days}d)</span>`
+      `<span class="stat-chip"><b>${m.workload_override_pct_24h}%</b> CPU override</span>`
     ].join('');
   }
 
   document.getElementById('k-pct').textContent = t.effective_pct != null ? `${t.effective_pct.toFixed(1)}%` : '--';
-  document.getElementById('k-mwh').textContent = t.remaining_mwh ? `${t.remaining_mwh.toLocaleString()} / ${t.full_charge_mwh.toLocaleString()} mWh (OS ${t.os_pct ?? '?'}%)` : 'Waiting for sample';
+  document.getElementById('k-mwh').textContent = t.remaining_mwh
+    ? `${t.remaining_mwh.toLocaleString()} / ${t.full_charge_mwh.toLocaleString()} mWh · OS ${t.os_pct ?? '?'}%`
+    : (hb.error || 'Waiting for sample');
 
   document.getElementById('k-health').textContent = m.health_pct != null ? `${m.health_pct.toFixed(1)}%` : (m.latest_full_mwh ? `${m.latest_full_mwh.toLocaleString()} mWh` : '--');
   document.getElementById('k-cycles').textContent = m.initial_cycles > 0
-    ? `Est. ${m.lifetime_cycles_est} / ${m.rated_cycles} cycles (+${m.tracked_efc} tracked EFC)`
-    : `+${m.tracked_efc} tracked EFC (paste HP Check for BMS cycle count)`;
+    ? `${m.lifetime_cycles_est} / ${m.rated_cycles} cycles (+${m.tracked_efc} EFC)`
+    : `+${m.tracked_efc} EFC · paste HP Check for cycle count`;
 
   if (monitorOnly) {
-    const online = hb.online !== false;
-    const statePill = !online
-      ? '<span class="pill err-pill">OFFLINE</span>'
-      : (t.charging ? '<span class="pill on">CHARGING</span>'
-        : (t.power_online ? '<span class="pill info">AC BYPASS</span>' : '<span class="pill off">ON BATTERY</span>'));
-    const rateW = t.charging && t.charge_rate_mw ? ` · +${(t.charge_rate_mw/1000).toFixed(1)}W`
-      : (t.discharging && t.discharge_rate_mw ? ` · -${(t.discharge_rate_mw/1000).toFixed(1)}W` : '');
-    document.getElementById('k-plug').innerHTML = `${statePill}${rateW}`;
-    document.getElementById('k-volt').textContent = `${t.voltage_mv ? t.voltage_mv.toLocaleString() : '?'} mV · float avg ${m.voltage_float_avg_mv ? m.voltage_float_avg_mv.toLocaleString() : '--'} mV · CPU ${hb.cpu_pct ?? '?'}%`;
+    const rateW = t.charging && t.charge_rate_mw ? `+${(t.charge_rate_mw/1000).toFixed(1)} W`
+      : (t.discharging && t.discharge_rate_mw ? `-${(t.discharge_rate_mw/1000).toFixed(1)} W` : (t.power_online ? '0.0 W' : '--'));
+    document.getElementById('k-plug').textContent = `${t.voltage_mv ? (t.voltage_mv / 1000).toFixed(2) + ' V' : '--'}`;
+    document.getElementById('k-volt').textContent = `${rateW} · float avg ${m.voltage_float_avg_mv ? (m.voltage_float_avg_mv / 1000).toFixed(2) + ' V' : '--'} · CPU ${hb.cpu_pct ?? '?'}%`;
 
-    document.getElementById('k-eff').textContent = `${m.efc_24h ?? 0} EFC / 24h`;
-    document.getElementById('k-proj').textContent = `Voltage range: ${m.voltage_min_mv ? m.voltage_min_mv.toLocaleString() : '--'} – ${m.voltage_max_mv ? m.voltage_max_mv.toLocaleString() : '--'} mV · avg ${m.voltage_avg_mv ? m.voltage_avg_mv.toLocaleString() : '--'} mV`;
+    document.getElementById('k-eff').textContent = `${m.efc_24h ?? 0} EFC`;
+    document.getElementById('k-proj').textContent = `Voltage: ${m.voltage_min_mv ? (m.voltage_min_mv / 1000).toFixed(2) : '--'}–${m.voltage_max_mv ? (m.voltage_max_mv / 1000).toFixed(2) : '--'} V (avg ${m.voltage_avg_mv ? (m.voltage_avg_mv / 1000).toFixed(2) : '--'} V)`;
   } else {
     const plugOn = hb.plug_is_on;
     document.getElementById('k-plug').innerHTML = `${hb.plug_name || 'WP6'} <span class="pill ${plugOn ? 'on' : 'off'}">${plugOn ? 'ON' : 'OFF'}</span>`;
@@ -387,14 +395,7 @@ async function refresh() {
     document.getElementById('k-proj').textContent = `+100 EFC: ${eff.proj_health_plus_100_efc_band}% vs ${eff.proj_health_plus_100_efc_full}% (0–100%)`;
   }
 
-  document.getElementById('chart-title').textContent = `Charge % & Pack Voltage History — ${hostLabel}`;
-  document.getElementById('chart-meta').textContent = monitorOnly
-    ? 'Blue = Charge % · Amber = Pack Voltage (V) · Green shading = AC Online'
-    : `Avg charge: ${m.avg_charge_min ?? '--'}m · Avg discharge: ${m.avg_discharge_min ?? '--'}m · Blue = % · Amber = V`;
   renderChart(m.chart, m.band, monitorOnly);
-
-  document.getElementById('hp-title').firstChild.textContent = `Paste HP Battery Check Snapshot — ${hostLabel} `;
-  document.getElementById('hp-table-title').textContent = `HP Battery Checks — ${hostLabel}`;
 
   if (!monitorOnly && !bandLoaded) {
     document.getElementById('in-low').value = m.band.low_pct;
