@@ -9,8 +9,8 @@ from battery_guard import (
     decide_action,
     evaluate_calibration,
 )
-from telemetry import BatteryTelemetry, parse_wmi_payload
-from tracker import parse_hp_check
+from telemetry import BatteryTelemetry, _encode_ps_command, parse_wmi_payload
+from tracker import host_heartbeat_path, host_history_path, host_hp_checks_path, parse_hp_check
 
 
 def make_telem(pct: float, power_online: bool = True) -> BatteryTelemetry:
@@ -193,6 +193,15 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertEqual(t.effective_pct, 50.0)
         self.assertEqual(t.source, "wmi_mwh")
         self.assertIsNone(t.discharge_rate_mw)
+
+    def test_host_paths_and_ps_encoding(self) -> None:
+        self.assertEqual(host_history_path(None).name, "history.csv")
+        self.assertEqual(host_history_path("local").name, "history.csv")
+        self.assertEqual(host_history_path("worker").name, "history_worker.csv")
+        self.assertEqual(host_hp_checks_path("worker").name, "hp_checks_worker.json")
+        self.assertEqual(host_heartbeat_path("worker").name, "heartbeat_worker.json")
+        enc = _encode_ps_command("Write-Output 'ok'")
+        self.assertTrue(len(enc) > 0 and enc.isascii())
 
 
 if __name__ == "__main__":

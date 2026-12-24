@@ -1,5 +1,18 @@
 {
-  "target_host": "HP-ENVY-4700U",
+  "target_host": "HP-ENVY",
+  "monitor_only": true,
+  "remote_hosts": [
+    {
+      "id": "worker",
+      "name": "HP-ENVY-4700U",
+      "ssh_alias": "worker",
+      "poll_interval_seconds": 30,
+      "baseline": {
+        "design_capacity_mwh": 51000,
+        "rated_cycles": 1000
+      }
+    }
+  ],
   "plug": {
     "name": "GHome-WP6",
     "device_id": "REPLACE_WITH_TUYA_DEVICE_ID",

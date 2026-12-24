@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import subprocess
@@ -150,9 +151,40 @@ def read_battery_local(timeout: float = 10.0) -> BatteryTelemetry:
     return parse_wmi_payload(data)
 
 
-def read_battery_ssh(ssh_alias: str, timeout: float = 12.0) -> BatteryTelemetry:
-    """Query remote Windows laptop WMI battery classes over SSH."""
-    encoded_cmd = _WMI_PS_SCRIPT.replace("\n", "; ")
+_REMOTE_WMI_PS_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$bs = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus | Select-Object -First 1
+$bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
+$sd = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -First 1
+$wb = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
+$cpu = (Get-CimInstance -ClassName Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+[PSCustomObject]@{
+  Host = $env:COMPUTERNAME
+  CpuPct = if ($cpu -ne $null) { [math]::Round([double]$cpu, 1) } else { $null }
+  RemainingCapacity = if ($bs) { $bs.RemainingCapacity } else { $null }
+  FullChargedCapacity = if ($bf) { $bf.FullChargedCapacity } else { $null }
+  DesignedCapacity = if ($sd) { $sd.DesignedCapacity } else { $null }
+  Voltage = if ($bs) { $bs.Voltage } else { $null }
+  PowerOnline = if ($bs) { $bs.PowerOnline } else { $null }
+  Charging = if ($bs) { $bs.Charging } else { $null }
+  Discharging = if ($bs) { $bs.Discharging } else { $null }
+  ChargeRate = if ($bs) { $bs.ChargeRate } else { $null }
+  DischargeRate = if ($bs) { $bs.DischargeRate } else { $null }
+  OsPct = if ($wb) { $wb.EstimatedChargeRemaining } else { $null }
+  Win32Status = if ($wb) { $wb.BatteryStatus } else { $null }
+} | ConvertTo-Json -Compress
+""".strip()
+
+
+def _encode_ps_command(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def read_remote_sample_ssh(
+    ssh_alias: str, timeout: float = 15.0
+) -> tuple[BatteryTelemetry, Optional[float], Optional[str]]:
+    """Query remote Windows laptop battery telemetry + CPU % + hostname over SSH."""
+    encoded = _encode_ps_command(_REMOTE_WMI_PS_SCRIPT)
     proc = subprocess.run(
         [
             "ssh",
@@ -164,8 +196,8 @@ def read_battery_ssh(ssh_alias: str, timeout: float = 12.0) -> BatteryTelemetry:
             "powershell",
             "-NoProfile",
             "-NonInteractive",
-            "-Command",
-            encoded_cmd,
+            "-EncodedCommand",
+            encoded,
         ],
         capture_output=True,
         text=True,
@@ -176,12 +208,22 @@ def read_battery_ssh(ssh_alias: str, timeout: float = 12.0) -> BatteryTelemetry:
         raise RuntimeError(
             f"Remote WMI query on '{ssh_alias}' failed (rc={proc.returncode}): {proc.stderr.strip()}"
         )
-    # Grab last JSON line in case SSH printed a banner/warning to stdout.
+    # Grab last JSON line in case SSH or PowerShell printed banners/CLIXML.
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
     if not lines:
         raise RuntimeError(f"No JSON telemetry from '{ssh_alias}': {proc.stdout.strip()}")
     data = json.loads(lines[-1])
-    return parse_wmi_payload(data)
+    telem = parse_wmi_payload(data)
+    cpu_raw = data.get("CpuPct")
+    cpu_pct = float(cpu_raw) if cpu_raw is not None else None
+    host = str(data["Host"]) if data.get("Host") else None
+    return telem, cpu_pct, host
+
+
+def read_battery_ssh(ssh_alias: str, timeout: float = 15.0) -> BatteryTelemetry:
+    """Query remote Windows laptop WMI battery classes over SSH."""
+    telem, _, _ = read_remote_sample_ssh(ssh_alias, timeout=timeout)
+    return telem
 
 
 class _FILETIME(ctypes.Structure):

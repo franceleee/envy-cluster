@@ -8,6 +8,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import socket
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -17,11 +18,18 @@ from typing import Any, Optional
 
 from dashboard import start_dashboard_server
 from plug import PlugConfig, TuyaPlug
-from telemetry import BatteryTelemetry, CpuLoadSampler, read_battery_local, read_battery_ssh
+from telemetry import (
+    BatteryTelemetry,
+    CpuLoadSampler,
+    read_battery_local,
+    read_battery_ssh,
+    read_remote_sample_ssh,
+)
 from tracker import (
     append_history,
     backfill_history_from_log,
     compute_metrics,
+    host_heartbeat_path,
     load_calibration_state,
     record_completed_calibration,
     save_calibration_state,
@@ -263,25 +271,131 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def write_heartbeat(
     telemetry: Optional[BatteryTelemetry],
-    cpu_pct: float,
+    cpu_pct: Optional[float],
     decision: Decision,
     state: ControllerState,
-    plug_cfg: PlugConfig,
+    plug_cfg: Optional[PlugConfig],
+    *,
+    host_name: Optional[str] = None,
+    host_id: Optional[str] = None,
+    monitor_only: bool = False,
+    online: bool = True,
+    error: Optional[str] = None,
 ) -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    path = host_heartbeat_path(host_id)
     payload = {
         "timestamp": time.time(),
-        "host": socket.gethostname(),
-        "plug_name": plug_cfg.name,
+        "host_id": host_id or "local",
+        "host": host_name or socket.gethostname(),
+        "monitor_only": monitor_only,
+        "online": online,
+        "error": error,
+        "plug_name": plug_cfg.name if plug_cfg else None,
         "plug_is_on": state.plug_is_on,
         "cpu_pct": cpu_pct,
         "workload_override": state.workload_override,
         "decision": asdict(decision),
         "telemetry": telemetry.to_dict() if telemetry else None,
     }
-    tmp = HEARTBEAT_PATH.with_suffix(".tmp")
+    tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(HEARTBEAT_PATH)
+    tmp.replace(path)
+
+
+def _remote_monitor_loop(remote_cfg: dict[str, Any], stop_event: threading.Event) -> None:
+    """Background poller for a remote Windows laptop over SSH (monitor-only)."""
+    host_id = str(remote_cfg.get("id") or remote_cfg.get("ssh_alias") or "remote")
+    ssh_alias = str(remote_cfg.get("ssh_alias") or host_id)
+    display_name = str(remote_cfg.get("name") or host_id)
+    interval_s = max(15, int(remote_cfg.get("poll_interval_seconds", 30)))
+
+    last_history_ts = 0.0
+    last_ac: Optional[bool] = None
+    last_charging: Optional[bool] = None
+    consecutive_failures = 0
+    state = ControllerState()
+    decision = Decision("HOLD", "remote_monitor_only")
+
+    log.info("Starting remote battery monitor for '%s' (ssh=%s, poll=%ds)", display_name, ssh_alias, interval_s)
+
+    while not stop_event.is_set():
+        now = time.time()
+        try:
+            telem, cpu_pct, remote_host = read_remote_sample_ssh(ssh_alias)
+            if remote_host:
+                display_name = remote_host
+            if consecutive_failures > 0:
+                log.info("Remote host '%s' back online (after %d failed checks)", display_name, consecutive_failures)
+            consecutive_failures = 0
+
+            write_heartbeat(
+                telem,
+                cpu_pct,
+                decision,
+                state,
+                None,
+                host_name=display_name,
+                host_id=host_id,
+                monitor_only=True,
+                online=True,
+            )
+
+            ac_changed = last_ac is not None and telem.power_online != last_ac
+            chg_changed = last_charging is not None and telem.charging != last_charging
+            if ac_changed or chg_changed or (now - last_history_ts) >= 60.0:
+                append_history(
+                    {
+                        "timestamp": round(now, 1),
+                        "iso_time": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                        "real_pct": telem.effective_pct,
+                        "os_pct": telem.os_pct,
+                        "remaining_mwh": telem.remaining_mwh,
+                        "full_charge_mwh": telem.full_charge_mwh,
+                        "voltage_mv": telem.voltage_mv,
+                        "ac_online": telem.power_online,
+                        "charging": telem.charging,
+                        "charge_rate_mw": telem.charge_rate_mw,
+                        "discharge_rate_mw": telem.discharge_rate_mw,
+                        "cpu_pct": cpu_pct if cpu_pct is not None else "",
+                        "plug_is_on": "",
+                        "workload_override": False,
+                        "mode": "monitor",
+                        "action": "HOLD",
+                        "reason": "remote_monitor_only",
+                    },
+                    host_id=host_id,
+                )
+                last_history_ts = now
+                last_ac = telem.power_online
+                last_charging = telem.charging
+        except Exception as exc:
+            consecutive_failures += 1
+            if consecutive_failures in (1, 5) or consecutive_failures % 30 == 0:
+                log.warning("Remote monitor '%s' (%s) unreachable (attempt %d): %s", display_name, ssh_alias, consecutive_failures, exc)
+            # Keep last known telemetry in heartbeat if available, just mark online=False
+            hb_path = host_heartbeat_path(host_id)
+            prev_hb: dict[str, Any] = {}
+            if hb_path.exists():
+                try:
+                    prev_hb = json.loads(hb_path.read_text(encoding="utf-8"))
+                except Exception:
+                    prev_hb = {}
+            prev_hb.update(
+                {
+                    "timestamp": now,
+                    "host_id": host_id,
+                    "host": prev_hb.get("host") or display_name,
+                    "monitor_only": True,
+                    "online": False,
+                    "error": str(exc).splitlines()[-1][:200],
+                }
+            )
+            tmp = hb_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(prev_hb, indent=2), encoding="utf-8")
+            tmp.replace(hb_path)
+
+        stop_event.wait(interval_s)
 
 
 def parse_runtime_settings(cfg: dict[str, Any]) -> tuple[ControllerThresholds, WorkloadConfig, int, int]:
@@ -319,8 +433,9 @@ def set_charge_band(cfg_path: Path, low_pct: float, high_pct: float) -> int:
 
 
 def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_run: bool = False) -> int:
-    plug_cfg = PlugConfig.from_dict(cfg["plug"])
-    plug = TuyaPlug(plug_cfg)
+    monitor_only = bool(cfg.get("monitor_only", False))
+    plug_cfg: Optional[PlugConfig] = PlugConfig.from_dict(cfg["plug"]) if cfg.get("plug") else None
+    plug: Optional[TuyaPlug] = TuyaPlug(plug_cfg) if (plug_cfg and not monitor_only) else None
     thresholds, workload_cfg, interval_s, refresh_s = parse_runtime_settings(cfg)
     last_cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else 0.0
 
@@ -329,13 +444,24 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
     cpu_window: deque[float] = deque(maxlen=2)
     last_history_ts = 0.0
     last_logged_plug: Optional[bool] = None
+    last_logged_ac: Optional[bool] = None
     last_logged_mode: Optional[str] = None
 
     backfilled = backfill_history_from_log()
     if backfilled:
         log.info("Backfilled %d historical samples from battery-guard.log into history.csv", backfilled)
 
+    stop_event = threading.Event()
     if not once:
+        for rc in cfg.get("remote_hosts", []) or []:
+            t = threading.Thread(
+                target=_remote_monitor_loop,
+                args=(rc, stop_event),
+                name=f"battery-remote-{rc.get('id') or rc.get('ssh_alias')}",
+                daemon=True,
+            )
+            t.start()
+
         web_port = int(cfg.get("dashboard", {}).get("port", 4757))
         start_dashboard_server(
             cfg_path=cfg_path,
@@ -346,30 +472,42 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             port=web_port,
         )
 
-    log.info(
-        "Starting Battery Guard on %s (plug=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds, dry_run=%s)",
-        socket.gethostname(),
-        plug_cfg.name,
-        thresholds.low_pct,
-        thresholds.high_pct,
-        workload_cfg.cpu_override_pct,
-        workload_cfg.cpu_sustain_seconds,
-        interval_s,
-        dry_run,
-    )
+    if monitor_only:
+        log.info(
+            "Starting Battery Guard in MONITOR-ONLY mode on %s (poll=%ds, remote_hosts=%d)",
+            socket.gethostname(),
+            interval_s,
+            len(cfg.get("remote_hosts", []) or []),
+        )
+    else:
+        log.info(
+            "Starting Battery Guard on %s (plug=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds, dry_run=%s)",
+            socket.gethostname(),
+            plug_cfg.name if plug_cfg else "NONE",
+            thresholds.low_pct,
+            thresholds.high_pct,
+            workload_cfg.cpu_override_pct,
+            workload_cfg.cpu_sustain_seconds,
+            interval_s,
+            dry_run,
+        )
 
     while True:
         now = time.time()
-        # Hot-reload thresholds/workload/polling if config.local.json changed on disk.
+        # Hot-reload thresholds/workload/polling/monitor_only if config.local.json changed on disk.
         try:
             if cfg_path.exists():
                 mtime = cfg_path.stat().st_mtime
                 if mtime != last_cfg_mtime:
                     new_cfg = load_config(cfg_path)
                     thresholds, workload_cfg, interval_s, refresh_s = parse_runtime_settings(new_cfg)
+                    monitor_only = bool(new_cfg.get("monitor_only", False))
+                    plug_cfg = PlugConfig.from_dict(new_cfg["plug"]) if new_cfg.get("plug") else None
+                    plug = TuyaPlug(plug_cfg) if (plug_cfg and not monitor_only) else None
                     last_cfg_mtime = mtime
                     log.info(
-                        "Reloaded config: band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds",
+                        "Reloaded config: monitor_only=%s, band=%.0f%%-%.0f%%, cpu_override=%.0f%%/%ds, poll=%ds",
+                        monitor_only,
                         thresholds.low_pct,
                         thresholds.high_pct,
                         workload_cfg.cpu_override_pct,
@@ -392,41 +530,67 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             log.warning("CPU sample failed (%s); assuming 0%%", exc)
             cpu_avg = 0.0
 
-        # Sync actual plug state when reachable.
-        try:
-            is_on, _, _ = plug.status()
-            if is_on is not None:
-                state.plug_is_on = is_on
-        except Exception as exc:
-            log.warning("Could not read plug status: %s", exc)
+        active_mode = "monitor" if monitor_only else "auto"
+        switched = False
 
-        override = load_override(now=now)
-        cal_state = load_calibration_state()
-        active_mode = "auto"
-
-        if cal_state is not None and telemetry is not None:
-            active_mode = f"calibrate:{cal_state.get('phase', 'discharging')}"
-            cal_decision, updated_cal, completed = evaluate_calibration(cal_state, telemetry, now)
-            if completed:
-                rec = record_completed_calibration(
-                    cal_state,
-                    after_full_mwh=telemetry.full_charge_mwh,
-                    end_mwh=telemetry.remaining_mwh,
-                )
-                log.info(
-                    "Calibration complete! FullChargeCapacity: %s -> %s mWh",
-                    rec.get("before_full_mwh"),
-                    rec.get("after_full_mwh"),
-                )
-                active_mode = "auto"
-                decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
-            else:
-                save_calibration_state(updated_cal)
-                decision = cal_decision or decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+        if monitor_only or plug is None:
+            state.plug_is_on = None
+            state.workload_override = False
+            decision = Decision("HOLD", "monitor_only")
         else:
-            if override:
-                active_mode = str(override.get("mode", "override"))
-            decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+            # Sync actual plug state when reachable.
+            try:
+                is_on, _, _ = plug.status()
+                if is_on is not None:
+                    state.plug_is_on = is_on
+            except Exception as exc:
+                log.warning("Could not read plug status: %s", exc)
+
+            override = load_override(now=now)
+            cal_state = load_calibration_state()
+
+            if cal_state is not None and telemetry is not None:
+                active_mode = f"calibrate:{cal_state.get('phase', 'discharging')}"
+                cal_decision, updated_cal, completed = evaluate_calibration(cal_state, telemetry, now)
+                if completed:
+                    rec = record_completed_calibration(
+                        cal_state,
+                        after_full_mwh=telemetry.full_charge_mwh,
+                        end_mwh=telemetry.remaining_mwh,
+                    )
+                    log.info(
+                        "Calibration complete! FullChargeCapacity: %s -> %s mWh",
+                        rec.get("before_full_mwh"),
+                        rec.get("after_full_mwh"),
+                    )
+                    active_mode = "auto"
+                    decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+                else:
+                    save_calibration_state(updated_cal)
+                    decision = cal_decision or decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+            else:
+                if override:
+                    active_mode = str(override.get("mode", "override"))
+                decision = decide_action(telemetry, cpu_avg, state, thresholds, workload_cfg, override, now)
+
+            if not dry_run:
+                try:
+                    if decision.action == "ON" and state.plug_is_on is not True:
+                        plug.set_power(True)
+                        state.plug_is_on = True
+                        state.last_switch_ts = now
+                        switched = True
+                    elif decision.action == "OFF" and state.plug_is_on is not False:
+                        plug.set_power(False)
+                        state.plug_is_on = False
+                        state.last_switch_ts = now
+                        state.last_countdown_refresh_ts = now
+                        switched = True
+                    elif state.plug_is_on is False and (now - state.last_countdown_refresh_ts) >= refresh_s:
+                        if plug.refresh_off_countdown():
+                            state.last_countdown_refresh_ts = now
+                except Exception as exc:
+                    log.error("Failed to command plug '%s': %s", plug_cfg.name if plug_cfg else "?", exc)
 
         pct_str = f"{telemetry.effective_pct:.1f}%" if (telemetry and telemetry.effective_pct is not None) else "N/A"
         mwh_str = (
@@ -437,41 +601,33 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
         volt_str = f"{telemetry.voltage_mv}mV" if (telemetry and telemetry.voltage_mv) else "N/A"
         ac_str = str(telemetry.power_online) if telemetry else "N/A"
 
-        log.info(
-            "batt=%s (%s, %s, ac=%s) cpu=%.1f%% plug=%s -> %s (%s)",
-            pct_str,
-            mwh_str,
-            volt_str,
-            ac_str,
-            cpu_avg,
-            "ON" if state.plug_is_on else ("OFF" if state.plug_is_on is False else "UNKNOWN"),
-            decision.action,
-            decision.reason,
-        )
+        if monitor_only:
+            log.info(
+                "[MONITOR] batt=%s (%s, %s, ac=%s) cpu=%.1f%%",
+                pct_str,
+                mwh_str,
+                volt_str,
+                ac_str,
+                cpu_avg,
+            )
+        else:
+            log.info(
+                "batt=%s (%s, %s, ac=%s) cpu=%.1f%% plug=%s -> %s (%s)",
+                pct_str,
+                mwh_str,
+                volt_str,
+                ac_str,
+                cpu_avg,
+                "ON" if state.plug_is_on else ("OFF" if state.plug_is_on is False else "UNKNOWN"),
+                decision.action,
+                decision.reason,
+            )
 
-        switched = False
-        if not dry_run:
-            try:
-                if decision.action == "ON" and state.plug_is_on is not True:
-                    plug.set_power(True)
-                    state.plug_is_on = True
-                    state.last_switch_ts = now
-                    switched = True
-                elif decision.action == "OFF" and state.plug_is_on is not False:
-                    plug.set_power(False)
-                    state.plug_is_on = False
-                    state.last_switch_ts = now
-                    state.last_countdown_refresh_ts = now
-                    switched = True
-                elif state.plug_is_on is False and (now - state.last_countdown_refresh_ts) >= refresh_s:
-                    if plug.refresh_off_countdown():
-                        state.last_countdown_refresh_ts = now
-            except Exception as exc:
-                log.error("Failed to command plug '%s': %s", plug_cfg.name, exc)
-
-        # Persist structured history every 60s or on any plug/mode transition.
+        # Persist structured history every 60s or on any plug/AC/mode transition.
+        ac_changed = telemetry is not None and last_logged_ac is not None and telemetry.power_online != last_logged_ac
         if telemetry is not None and (
             switched
+            or ac_changed
             or last_logged_plug != state.plug_is_on
             or last_logged_mode != active_mode
             or (now - last_history_ts) >= 60.0
@@ -491,7 +647,7 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
                         "charge_rate_mw": telemetry.charge_rate_mw,
                         "discharge_rate_mw": telemetry.discharge_rate_mw,
                         "cpu_pct": cpu_avg,
-                        "plug_is_on": state.plug_is_on,
+                        "plug_is_on": "" if monitor_only else state.plug_is_on,
                         "workload_override": state.workload_override,
                         "mode": active_mode,
                         "action": decision.action,
@@ -500,11 +656,20 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
                 )
                 last_history_ts = now
                 last_logged_plug = state.plug_is_on
+                last_logged_ac = telemetry.power_online
                 last_logged_mode = active_mode
             except Exception as exc:
                 log.warning("Could not append history.csv: %s", exc)
 
-        write_heartbeat(telemetry, cpu_avg, decision, state, plug_cfg)
+        write_heartbeat(
+            telemetry,
+            cpu_avg,
+            decision,
+            state,
+            None if monitor_only else plug_cfg,
+            monitor_only=monitor_only,
+            online=True,
+        )
 
         if once:
             return 0
@@ -581,32 +746,44 @@ def show_status(cfg_path: Path) -> int:
     if cfg_path.exists():
         try:
             cfg = load_config(cfg_path)
-            th, wl, poll_s, _ = parse_runtime_settings(cfg)
-            print(f"Band:       {th.low_pct:.0f}% - {th.high_pct:.0f}% (heavy CPU >= {wl.cpu_override_pct:.0f}% for {wl.cpu_sustain_seconds}s -> AC ON, poll {poll_s}s)")
-            plug = TuyaPlug(PlugConfig.from_dict(cfg["plug"]))
-            is_on, dps, _ = plug.status()
-            print(f"Plug:       {plug.cfg.name} ({plug._resolved_ip or plug.cfg.ip}) -> {'ON' if is_on else 'OFF'} | DPS={dps}")
+            monitor_only = bool(cfg.get("monitor_only", False))
+            if monitor_only:
+                print("Mode:       MONITOR-ONLY (smart plug disabled)")
+            else:
+                th, wl, poll_s, _ = parse_runtime_settings(cfg)
+                print(f"Band:       {th.low_pct:.0f}% - {th.high_pct:.0f}% (heavy CPU >= {wl.cpu_override_pct:.0f}% for {wl.cpu_sustain_seconds}s -> AC ON, poll {poll_s}s)")
+                plug = TuyaPlug(PlugConfig.from_dict(cfg["plug"]))
+                is_on, dps, _ = plug.status()
+                print(f"Plug:       {plug.cfg.name} ({plug._resolved_ip or plug.cfg.ip}) -> {'ON' if is_on else 'OFF'} | DPS={dps}")
             m = compute_metrics(cfg)
             if m["health_pct"] is not None:
                 print(
                     f"Health:     {m['health_pct']:.1f}% ({m['latest_full_mwh']} / {m['design_mwh']} mWh) | "
                     f"Est. Cycles: {m['lifetime_cycles_est']} / {m['rated_cycles']} (+{m['tracked_efc']} EFC)"
                 )
-            eff = m["efficiency"]
             print(
-                f"Efficiency: ~{eff['wear_savings_pct']:.0f}% less wear vs 0-100% | "
-                f"+100 EFC est: {eff['proj_health_plus_100_efc_band']}% (band) vs {eff['proj_health_plus_100_efc_full']}% (full)"
-            )
-            print(
-                f"Activity:   {m['toggles_24h']} toggles/24h | {m['efc_per_day']} EFC/day | "
-                f"avg charge {m['avg_charge_min']}m / discharge {m['avg_discharge_min']}m | "
+                f"Activity:   {m['efc_24h']} EFC (24h) | AC online {m['ac_pct_24h']}% (24h) | "
+                f"float avg {m['voltage_float_avg_mv'] or '--'} mV | "
                 f"dashboard http://127.0.0.1:4757/"
             )
+            for rc in cfg.get("remote_hosts", []) or []:
+                rid = str(rc.get("id") or rc.get("ssh_alias") or "remote")
+                rname = str(rc.get("name") or rid)
+                hb_path = host_heartbeat_path(rid)
+                if hb_path.exists():
+                    rhb = json.loads(hb_path.read_text(encoding="utf-8"))
+                    rt = rhb.get("telemetry") or {}
+                    status_str = "ONLINE" if rhb.get("online") else "OFFLINE"
+                    print(
+                        f"Remote:     {rhb.get('host') or rname} [{status_str}] -> "
+                        f"{rt.get('effective_pct', '?')}% ({rt.get('remaining_mwh', '?')}/{rt.get('full_charge_mwh', '?')} mWh, "
+                        f"{rt.get('voltage_mv', '?')} mV, AC={rt.get('power_online')})"
+                    )
             if m["calibration_state"]:
                 cs = m["calibration_state"]
                 print(f"Calibrate:  ACTIVE phase={cs['phase']} (floor {cs['floor_pct']}%, min {cs.get('min_pct_reached')}%)")
         except Exception as exc:
-            print(f"Plug:       ERROR ({exc})")
+            print(f"Status:     ERROR ({exc})")
     else:
         print(f"Plug:       Not configured yet ({cfg_path.name} missing)")
     return 0
@@ -642,6 +819,7 @@ def main() -> int:
     parser.add_argument("--floor", type=float, default=5.0, help="Discharge floor %% for --calibrate (default 5.0)")
     parser.add_argument("--cancel-calibrate", action="store_true", help="Cancel active calibration and return to auto")
     parser.add_argument("--hp-check-file", type=Path, default=None, help="Parse and save an HP Battery Check text file")
+    parser.add_argument("--host", type=str, default=None, help="Target host id for --hp-check-file (e.g. worker)")
     parser.add_argument("--minutes", type=int, default=None, help="Optional expiry in minutes for --force-on/--force-off")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
@@ -662,8 +840,8 @@ def main() -> int:
         print("Calibration cancelled: back to auto mode.")
         return 0
     if args.hp_check_file:
-        entry = save_hp_check(args.hp_check_file.read_text(encoding="utf-8"))
-        print(f"Saved HP Battery Check: {json.dumps(entry)}")
+        entry = save_hp_check(args.hp_check_file.read_text(encoding="utf-8"), host_id=args.host)
+        print(f"Saved HP Battery Check ({args.host or 'local'}): {json.dumps(entry)}")
         return 0
     if args.force_on:
         save_override("force_on", args.minutes)

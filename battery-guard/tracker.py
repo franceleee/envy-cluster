@@ -39,18 +39,47 @@ HISTORY_FIELDS = [
 ]
 
 
-def ensure_history_header() -> None:
+def _normalize_host_id(host_id: Optional[str]) -> Optional[str]:
+    if not host_id or host_id == "local":
+        return None
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(host_id).strip()).strip("_").lower()
+    return safe or None
+
+
+def host_history_path(host_id: Optional[str] = None) -> Path:
+    hid = _normalize_host_id(host_id)
+    return HISTORY_CSV if hid is None else (LOGS_DIR / f"history_{hid}.csv")
+
+
+def host_hp_checks_path(host_id: Optional[str] = None) -> Path:
+    hid = _normalize_host_id(host_id)
+    return HP_CHECKS_PATH if hid is None else (LOGS_DIR / f"hp_checks_{hid}.json")
+
+
+def host_calibrations_path(host_id: Optional[str] = None) -> Path:
+    hid = _normalize_host_id(host_id)
+    return CALIBRATIONS_PATH if hid is None else (LOGS_DIR / f"calibrations_{hid}.json")
+
+
+def host_heartbeat_path(host_id: Optional[str] = None) -> Path:
+    hid = _normalize_host_id(host_id)
+    return (LOGS_DIR / "heartbeat.json") if hid is None else (LOGS_DIR / f"heartbeat_{hid}.json")
+
+
+def ensure_history_header(host_id: Optional[str] = None) -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    if not HISTORY_CSV.exists():
-        with HISTORY_CSV.open("w", newline="", encoding="utf-8") as f:
+    path = host_history_path(host_id)
+    if not path.exists():
+        with path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
             writer.writeheader()
 
 
-def append_history(row: dict[str, Any]) -> None:
-    ensure_history_header()
+def append_history(row: dict[str, Any], host_id: Optional[str] = None) -> None:
+    ensure_history_header(host_id)
+    path = host_history_path(host_id)
     clean = {k: row.get(k, "") for k in HISTORY_FIELDS}
-    with HISTORY_CSV.open("a", newline="", encoding="utf-8") as f:
+    with path.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
         writer.writerow(clean)
 
@@ -168,12 +197,13 @@ def load_json_list(path: Path) -> list[dict[str, Any]]:
         return []
 
 
-def save_hp_check(text: str) -> dict[str, Any]:
+def save_hp_check(text: str, host_id: Optional[str] = None) -> dict[str, Any]:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     entry = parse_hp_check(text)
-    items = load_json_list(HP_CHECKS_PATH)
+    path = host_hp_checks_path(host_id)
+    items = load_json_list(path)
     items.append(entry)
-    HP_CHECKS_PATH.write_text(json.dumps(items, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(items, indent=2), encoding="utf-8")
     return entry
 
 
@@ -280,21 +310,62 @@ def _shallow_wear_factor(low_pct: float, high_pct: float) -> float:
     return round(min(1.5, dod_factor * voltage_factor), 2)
 
 
-def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[str, Any]:
-    """Compute cycle counts, wear efficiency estimates, empirical fade, and chart series."""
+def _baseline_for_host(cfg: dict[str, Any], host_id: Optional[str]) -> dict[str, Any]:
+    hid = _normalize_host_id(host_id)
+    if hid is None:
+        return cfg.get("baseline", {}) or {}
+    for item in cfg.get("remote_hosts", []) or []:
+        if _normalize_host_id(item.get("id") or item.get("ssh_alias")) == hid:
+            return item.get("baseline", {}) or {}
+    return {}
+
+
+def compute_metrics(
+    cfg: dict[str, Any],
+    max_chart_points: int = 360,
+    host_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Compute cycle counts, float voltage, wear efficiency estimates, empirical fade, and chart series."""
     now = time.time()
-    baseline = cfg.get("baseline", {})
+    hid = _normalize_host_id(host_id)
+    monitor_only = bool(cfg.get("monitor_only", False)) or (hid is not None)
+
+    baseline = _baseline_for_host(cfg, hid)
+    hp_checks = load_json_list(host_hp_checks_path(hid))
+    calibrations = load_json_list(host_calibrations_path(hid))
+    cal_state = load_calibration_state() if hid is None else None
+
     design_mwh = _to_int(baseline.get("design_capacity_mwh"))
-    initial_cycles = _to_float(baseline.get("initial_cycle_count")) or 0.0
+    initial_cycles = _to_float(baseline.get("initial_cycle_count"))
     rated_cycles = _to_int(baseline.get("rated_cycles")) or 1000
+
+    # Auto-enrich design capacity / cycle baseline from saved HP Battery Checks if not set in config.
+    if hp_checks:
+        if design_mwh is None:
+            for hc in reversed(hp_checks):
+                if hc.get("design_capacity_mwh"):
+                    design_mwh = _to_int(hc["design_capacity_mwh"])
+                    break
+        if initial_cycles is None:
+            for hc in hp_checks:
+                if hc.get("cycle_count") is not None:
+                    initial_cycles = float(hc["cycle_count"])
+                    break
+        for hc in reversed(hp_checks):
+            if hc.get("rated_cycles"):
+                rated_cycles = int(hc["rated_cycles"])
+                break
+    if initial_cycles is None:
+        initial_cycles = 0.0
 
     th = cfg.get("thresholds", {})
     low_pct = float(th.get("low_pct", 45.0))
     high_pct = float(th.get("high_pct", 55.0))
 
     rows: list[dict[str, Any]] = []
-    if HISTORY_CSV.exists():
-        with HISTORY_CSV.open("r", encoding="utf-8", errors="ignore") as f:
+    hist_path = host_history_path(hid)
+    if hist_path.exists():
+        with hist_path.open("r", encoding="utf-8", errors="ignore") as f:
             for r in csv.DictReader(f):
                 ts = _to_float(r.get("timestamp"))
                 if ts is None:
@@ -309,6 +380,7 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
                         "mv": _to_int(r.get("voltage_mv")),
                         "cpu": _to_float(r.get("cpu_pct")),
                         "ac": _to_bool(r.get("ac_online")),
+                        "charging": _to_bool(r.get("charging")),
                         "plug": _to_bool(r.get("plug_is_on")),
                         "wl": _to_bool(r.get("workload_override")) or False,
                         "mode": r.get("mode", "auto"),
@@ -317,18 +389,17 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
                     }
                 )
 
-    hp_checks = load_json_list(HP_CHECKS_PATH)
-    calibrations = load_json_list(CALIBRATIONS_PATH)
-    cal_state = load_calibration_state()
-
     total_discharged_mwh = 0
     total_charged_mwh = 0
+    discharged_24h_mwh = 0
     toggles_24h = 0
     transitions: list[dict[str, Any]] = []
     charge_legs_min: list[float] = []
     discharge_legs_min: list[float] = []
     voltages: list[int] = []
+    float_voltages: list[int] = []
     wl_samples = 0
+    ac_samples_24h = 0
     total_samples_24h = 0
 
     prev = None
@@ -341,10 +412,14 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
             latest_full_mwh = r["full_mwh"]
         if r["mv"]:
             voltages.append(r["mv"])
+            if r["ac"] is True and (r["charging"] is False or (r["pct"] is not None and r["pct"] >= 95.0)):
+                float_voltages.append(r["mv"])
         if (now - r["ts"]) <= 86400:
             total_samples_24h += 1
             if r["wl"]:
                 wl_samples += 1
+            if r["ac"] is True:
+                ac_samples_24h += 1
 
         if prev is not None:
             dt_s = r["ts"] - prev["ts"]
@@ -352,10 +427,26 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
                 diff = r["rem_mwh"] - prev["rem_mwh"]
                 if diff < 0:
                     total_discharged_mwh += -diff
+                    if (now - r["ts"]) <= 86400:
+                        discharged_24h_mwh += -diff
                 elif diff > 0:
                     total_charged_mwh += diff
 
-            if r["plug"] is not None and prev["plug"] is not None and r["plug"] != prev["plug"]:
+            if monitor_only:
+                if r["ac"] is not None and prev["ac"] is not None and r["ac"] != prev["ac"]:
+                    if (now - r["ts"]) <= 86400:
+                        toggles_24h += 1
+                    transitions.append(
+                        {
+                            "ts": r["ts"],
+                            "iso": r["iso"],
+                            "to": "AC ON" if r["ac"] else "BATTERY",
+                            "pct": r["pct"],
+                            "mv": r["mv"],
+                            "reason": "power_change",
+                        }
+                    )
+            elif r["plug"] is not None and prev["plug"] is not None and r["plug"] != prev["plug"]:
                 if (now - r["ts"]) <= 86400:
                     toggles_24h += 1
                 transitions.append(
@@ -384,6 +475,7 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
 
     ref_full = latest_full_mwh or design_mwh or 44250
     tracked_efc = round(total_discharged_mwh / ref_full, 3) if ref_full > 0 else 0.0
+    efc_24h = round(discharged_24h_mwh / ref_full, 3) if ref_full > 0 else 0.0
     span_days = max(1 / 24, (rows[-1]["ts"] - rows[0]["ts"]) / 86400.0) if len(rows) >= 2 else (1 / 24)
     efc_per_day = round(tracked_efc / span_days, 2) if len(rows) >= 2 else 0.0
 
@@ -446,6 +538,8 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
         chart_rows = [rows[int(i * step)] for i in range(max_chart_points - 1)] + [rows[-1]]
 
     return {
+        "host_id": hid or "local",
+        "monitor_only": monitor_only,
         "samples_total": len(rows),
         "span_days": round(span_days, 2),
         "design_mwh": design_mwh,
@@ -454,6 +548,7 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
         "initial_cycles": initial_cycles,
         "rated_cycles": rated_cycles,
         "tracked_efc": tracked_efc,
+        "efc_24h": efc_24h,
         "effective_wear_efc": effective_wear_efc,
         "lifetime_cycles_est": lifetime_cycles_est,
         "total_discharged_mwh": total_discharged_mwh,
@@ -465,6 +560,8 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
         "voltage_min_mv": min(voltages) if voltages else None,
         "voltage_avg_mv": round(sum(voltages) / len(voltages)) if voltages else None,
         "voltage_max_mv": max(voltages) if voltages else None,
+        "voltage_float_avg_mv": round(sum(float_voltages) / len(float_voltages)) if float_voltages else None,
+        "ac_pct_24h": round((ac_samples_24h / total_samples_24h) * 100.0, 1) if total_samples_24h else None,
         "workload_override_pct_24h": round((wl_samples / total_samples_24h) * 100.0, 1) if total_samples_24h else 0.0,
         "band": {"low_pct": low_pct, "high_pct": high_pct},
         "efficiency": {
@@ -489,6 +586,7 @@ def compute_metrics(cfg: dict[str, Any], max_chart_points: int = 360) -> dict[st
                 "mv": r["mv"],
                 "full_mwh": r["full_mwh"],
                 "cpu": r["cpu"],
+                "ac": r["ac"],
                 "plug": r["plug"],
             }
             for r in chart_rows
