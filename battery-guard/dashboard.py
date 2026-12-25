@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from tracker import (
     compute_metrics,
+    get_metric_series,
     host_heartbeat_path,
     save_calibration_state,
     save_hp_check,
@@ -54,6 +55,19 @@ DASHBOARD_HTML = r"""<!doctype html>
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; }
   .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .card.clickable { cursor: pointer; transition: border-color .15s, transform .12s, background .15s; position: relative; }
+  .card.clickable:hover { border-color: var(--blue); background: #1a212c; transform: translateY(-1px); }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .drill-hint { font-size: 11px; color: var(--blue); opacity: 0; transition: opacity .15s; white-space: nowrap; }
+  .card.clickable:hover .drill-hint { opacity: 1; }
+  .detail-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .pill-group { display: inline-flex; gap: 4px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 3px; }
+  .pill-btn { background: transparent; border: 1px solid transparent; color: var(--soft); border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .pill-btn:hover { color: var(--ink); background: rgba(255,255,255,.04); border-color: transparent; }
+  .pill-btn.active { background: #1f6feb; color: #fff; border-color: #388bfd; }
+  .chart-wrap { position: relative; }
+  .chart-tip { display: none; position: absolute; pointer-events: none; background: #1f242d; border: 1px solid var(--blue); border-radius: 8px; padding: 6px 10px; font-size: 12px; color: var(--ink); box-shadow: 0 8px 24px rgba(0,0,0,.5); z-index: 30; white-space: nowrap; }
+  svg.tall { height: 300px; }
   .kpi { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
   .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
   .on { background: rgba(63,185,80,.18); color: var(--green); }
@@ -124,29 +138,45 @@ DASHBOARD_HTML = r"""<!doctype html>
     <button class="danger" onclick="post('/api/calibrate/cancel', {})">Cancel Calibration</button>
   </div>
 
+  <div id="overview-view" style="display:grid;gap:18px">
   <div class="grid">
-    <div class="card">
-      <div class="soft">Battery Charge <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
+    <div class="card clickable" onclick="openMetric('pct')">
+      <div class="card-head">
+        <div class="soft">Battery Charge <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
       <div class="kpi" id="k-pct">--</div>
       <div class="soft" id="k-mwh">--</div>
     </div>
-    <div class="card">
-      <div class="soft">Pack Health <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current FullChargeCapacity divided by factory design capacity. Note: HP Adaptive Battery Optimizer can lower reported full capacity slightly while active to protect cells.</span></span></div>
+    <div class="card clickable" onclick="openMetric('full_mwh')">
+      <div class="card-head">
+        <div class="soft">Pack Health <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current FullChargeCapacity divided by factory design capacity. Note: HP Adaptive Battery Optimizer can lower reported full capacity slightly while active to protect cells.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
       <div class="kpi" id="k-health">--</div>
       <div class="soft" id="k-cycles">--</div>
     </div>
-    <div class="card">
-      <div class="soft" id="k-power-label">Power &amp; Float Voltage <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Float Voltage (mV):</b> Average pack voltage while plugged in at 95–100% (not charging). Lets you verify whether HP Adaptive Battery Optimizer is holding a gentler float voltage instead of pinning cells at ~13,100 mV.</span></span></div>
+    <div class="card clickable" onclick="openMetric('voltage_v')">
+      <div class="card-head">
+        <div class="soft" id="k-power-label">Power &amp; Float Voltage <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Float Voltage (V):</b> Average pack voltage while plugged in at 95–100% (not charging). Lets you verify whether HP Adaptive Battery Optimizer is holding a gentler float voltage instead of pinning cells at ~13.1 V.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
       <div class="kpi" id="k-plug">--</div>
       <div class="soft" id="k-volt">--</div>
     </div>
-    <div class="card">
-      <div class="soft" id="k-fourth-label">Package Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Package Power (W):</b> Live CPU/SoC power draw from Windows RAPL EnergyMeter, plus 24h average, peak watts, and estimated Wh consumed over the last 24 hours.</span></span></div>
+    <div class="card clickable" onclick="openMetric('pkg_power_w')">
+      <div class="card-head">
+        <div class="soft" id="k-fourth-label">Package Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Package Power (W):</b> Live CPU/SoC power draw from Windows RAPL EnergyMeter, plus 24h average, peak watts, and estimated Wh consumed over the last 24 hours.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
       <div class="kpi" id="k-pwr">--</div>
       <div class="soft" id="k-pwr-sub">--</div>
     </div>
-    <div class="card">
-      <div class="soft">Temp &amp; System <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Thermal Zone Temp (°C):</b> Live CPU/chassis thermal sensor (TSZ0) via Windows WMI, plus 24h avg/max temperature, CPU %, and RAM %.</span></span></div>
+    <div class="card clickable" onclick="openMetric('temp_c')">
+      <div class="card-head">
+        <div class="soft">Temp &amp; System <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Thermal Zone Temp (°C):</b> Live CPU/chassis thermal sensor (TSZ0) via Windows WMI, plus 24h avg/max temperature, CPU %, and RAM %.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
       <div class="kpi" id="k-temp">--</div>
       <div class="soft" id="k-temp-sub">--</div>
     </div>
@@ -217,11 +247,82 @@ DASHBOARD_HTML = r"""<!doctype html>
       <tbody id="tbl-hp"></tbody>
     </table>
   </div>
+  </div>
+
+  <section id="detail-view" style="display:none;gap:16px">
+    <div class="detail-bar">
+      <div class="row">
+        <button onclick="closeMetric()">&larr; Back</button>
+        <h2 id="d-title" style="margin:0;font-size:17px">Metric History</h2>
+      </div>
+      <div class="row">
+        <div class="pill-group" id="d-ranges">
+          <button type="button" class="pill-btn" data-range="6h" onclick="setRange('6h')">6h</button>
+          <button type="button" class="pill-btn" data-range="24h" onclick="setRange('24h')">24h</button>
+          <button type="button" class="pill-btn" data-range="7d" onclick="setRange('7d')">7d</button>
+          <button type="button" class="pill-btn" data-range="30d" onclick="setRange('30d')">30d</button>
+          <button type="button" class="pill-btn" data-range="all" onclick="setRange('all')">All</button>
+        </div>
+        <button onclick="downloadSeriesCsv()">Download CSV</button>
+      </div>
+    </div>
+
+    <div class="pill-group" id="d-metrics">
+      <button type="button" class="pill-btn" data-metric="pct" onclick="openMetric('pct')">Charge %</button>
+      <button type="button" class="pill-btn" data-metric="full_mwh" onclick="openMetric('full_mwh')">Full Capacity (mWh)</button>
+      <button type="button" class="pill-btn" data-metric="voltage_v" onclick="openMetric('voltage_v')">Voltage (V)</button>
+      <button type="button" class="pill-btn" data-metric="pkg_power_w" onclick="openMetric('pkg_power_w')">Package Power (W)</button>
+      <button type="button" class="pill-btn" data-metric="temp_c" onclick="openMetric('temp_c')">Temp (&deg;C)</button>
+      <button type="button" class="pill-btn" data-metric="cpu_pct" onclick="openMetric('cpu_pct')">CPU %</button>
+      <button type="button" class="pill-btn" data-metric="mem_used_pct" onclick="openMetric('mem_used_pct')">RAM %</button>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="soft">Latest</div>
+        <div class="kpi" id="d-last">--</div>
+        <div class="soft" id="d-span">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Average</div>
+        <div class="kpi" id="d-avg">--</div>
+        <div class="soft" id="d-count">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Min / Max</div>
+        <div class="kpi" id="d-minmax">--</div>
+        <div class="soft" id="d-range-lbl">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Change (Start &rarr; End)</div>
+        <div class="kpi" id="d-delta">--</div>
+        <div class="soft" id="d-start-end">--</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="chart-wrap" id="d-chart-wrap">
+        <svg id="d-chart" class="tall" viewBox="0 0 1000 300" preserveAspectRatio="none"></svg>
+        <div id="d-tip" class="chart-tip"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Recorded Samples (newest first)</h2>
+      <table>
+        <thead><tr><th>Date &amp; Time</th><th>Value</th></tr></thead>
+        <tbody id="d-tbl"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 <script>
-const hashHost = (location.hash || '').replace(/^#/, '').trim();
-let selectedHost = hashHost || sessionStorage.getItem('bm_host') || 'local';
+const hashParts = (location.hash || '').replace(/^#/, '').split('/');
+let selectedHost = hashParts[0] || sessionStorage.getItem('bm_host') || 'local';
+let activeMetric = hashParts[1] || null;
+let activeRange = 'all';
 let bandLoaded = false;
+let lastDetailSeries = null;
 
 function toggleTip(ev, el) {
   ev.stopPropagation();
@@ -236,12 +337,163 @@ function tipHtml(text) {
   return `<span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box">${text}</span></span>`;
 }
 
+function syncHash() {
+  const h = activeMetric ? `#${selectedHost}/${activeMetric}` : `#${selectedHost}`;
+  history.replaceState(null, '', h);
+}
+
 function selectHost(id) {
   selectedHost = id;
   sessionStorage.setItem('bm_host', id);
-  history.replaceState(null, '', '#' + id);
+  syncHash();
   document.getElementById('hp-msg').textContent = '';
   refresh();
+}
+
+function openMetric(metric) {
+  activeMetric = metric;
+  syncHash();
+  document.getElementById('overview-view').style.display = 'none';
+  document.getElementById('detail-view').style.display = 'grid';
+  loadMetricDetail();
+}
+
+function closeMetric() {
+  activeMetric = null;
+  syncHash();
+  document.getElementById('detail-view').style.display = 'none';
+  document.getElementById('overview-view').style.display = 'grid';
+  refresh();
+}
+
+function setRange(r) {
+  activeRange = r;
+  if (activeMetric) loadMetricDetail();
+}
+
+function downloadSeriesCsv() {
+  if (!activeMetric) return;
+  window.location.href = `/api/series.csv?host=${encodeURIComponent(selectedHost)}&metric=${encodeURIComponent(activeMetric)}&range=${encodeURIComponent(activeRange)}`;
+}
+
+function fmtVal(v, spec) {
+  if (v == null) return '--';
+  const num = spec.decimals > 0 ? Number(v).toFixed(spec.decimals) : Number(v).toLocaleString();
+  return `${num} ${spec.unit}`.trim();
+}
+
+function renderDetailChart(pts, spec) {
+  const svg = document.getElementById('d-chart');
+  const tip = document.getElementById('d-tip');
+  tip.style.display = 'none';
+  if (!pts || pts.length < 2) {
+    svg.innerHTML = '<text x="24" y="150" fill="#8b949e">Not enough recorded samples yet for this time range.</text>';
+    return;
+  }
+  const W = 1000, H = 300, padL = 62, padR = 18, padT = 18, padB = 28;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const t0 = pts[0].ts, t1 = Math.max(t0 + 60, pts[pts.length - 1].ts);
+  const vals = pts.map(p => p.v);
+  let vMin = Math.min(...vals), vMax = Math.max(...vals);
+  if (vMax === vMin) {
+    const pad = Math.max(1, Math.abs(vMax) * 0.05);
+    vMin -= pad; vMax += pad;
+  } else {
+    const pad = (vMax - vMin) * 0.08;
+    vMin -= pad; vMax += pad;
+  }
+  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
+  const y = v => padT + (1 - (v - vMin) / (vMax - vMin)) * ch;
+
+  let out = '';
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const val = vMin + (vMax - vMin) * frac;
+    const yg = padT + (1 - frac) * ch;
+    out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
+    const lbl = spec.decimals > 0 ? val.toFixed(spec.decimals) : Math.round(val).toLocaleString();
+    out += `<text x="6" y="${yg+4}" fill="#8b949e" font-size="11">${lbl}</text>`;
+  }
+  const linePts = pts.map(p => `${x(p.ts).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+  const areaPts = `${x(pts[0].ts).toFixed(1)},${(padT+ch).toFixed(1)} ${linePts} ${x(pts[pts.length-1].ts).toFixed(1)},${(padT+ch).toFixed(1)}`;
+  out += `<polygon fill="${spec.color}" fill-opacity="0.12" points="${areaPts}" />`;
+  out += `<polyline fill="none" stroke="${spec.color}" stroke-width="2.4" points="${linePts}" />`;
+  out += `<line id="d-xhair" x1="0" y1="${padT}" x2="0" y2="${padT+ch}" stroke="#8b949e" stroke-dasharray="3,3" style="display:none" />`;
+  out += `<circle id="d-dot" cx="0" cy="0" r="4.5" fill="${spec.color}" stroke="#0d1117" stroke-width="2" style="display:none" />`;
+
+  const spanH = (t1 - t0) / 3600;
+  const fmtT = ts => {
+    const dt = new Date(ts * 1000);
+    return spanH > 30
+      ? dt.toLocaleDateString([], {month:'short', day:'numeric'}) + ' ' + dt.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})
+      : dt.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  };
+  out += `<text x="${padL}" y="${H-8}" fill="#8b949e" font-size="11">${fmtT(t0)}</text>`;
+  out += `<text x="${W-padR}" y="${H-8}" fill="#8b949e" font-size="11" text-anchor="end">${fmtT(t1)}</text>`;
+  svg.innerHTML = out;
+
+  svg.onmousemove = ev => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    const targetTs = t0 + Math.max(0, Math.min(1, (relX - padL) / cw)) * (t1 - t0);
+    let best = pts[0], bestDist = Math.abs(pts[0].ts - targetTs);
+    for (let i = 1; i < pts.length; i++) {
+      const dist = Math.abs(pts[i].ts - targetTs);
+      if (dist < bestDist) { bestDist = dist; best = pts[i]; }
+    }
+    const cx = x(best.ts), cy = y(best.v);
+    const xh = document.getElementById('d-xhair');
+    const dot = document.getElementById('d-dot');
+    if (xh && dot) {
+      xh.setAttribute('x1', cx); xh.setAttribute('x2', cx); xh.style.display = 'block';
+      dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.style.display = 'block';
+    }
+    const dt = new Date(best.ts * 1000).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+    tip.innerHTML = `<b>${fmtVal(best.v, spec)}</b><br><span class="soft">${dt}</span>`;
+    tip.style.display = 'block';
+    const px = (cx / W) * rect.width;
+    const py = (cy / H) * rect.height;
+    tip.style.left = `${Math.min(rect.width - 150, Math.max(8, px + 12))}px`;
+    tip.style.top = `${Math.max(8, py - 38)}px`;
+  };
+  svg.onmouseleave = () => {
+    tip.style.display = 'none';
+    const xh = document.getElementById('d-xhair');
+    const dot = document.getElementById('d-dot');
+    if (xh) xh.style.display = 'none';
+    if (dot) dot.style.display = 'none';
+  };
+}
+
+async function loadMetricDetail() {
+  if (!activeMetric) return;
+  document.querySelectorAll('#d-metrics .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.metric === activeMetric));
+  document.querySelectorAll('#d-ranges .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.range === activeRange));
+
+  const r = await fetch(`/api/series?host=${encodeURIComponent(selectedHost)}&metric=${encodeURIComponent(activeMetric)}&range=${encodeURIComponent(activeRange)}`);
+  const d = await r.json();
+  if (!r.ok) return;
+  lastDetailSeries = d;
+  const spec = d.spec;
+  const st = d.stats;
+
+  document.getElementById('d-title').textContent = `${spec.label} — Long-Term Recording`;
+  document.getElementById('d-last').textContent = fmtVal(st.last, spec);
+  document.getElementById('d-span').textContent = st.span_hours >= 48 ? `Span: ${(st.span_hours/24).toFixed(1)} days` : `Span: ${st.span_hours} hours`;
+  document.getElementById('d-avg').textContent = fmtVal(st.avg, spec);
+  document.getElementById('d-count').textContent = `${st.count.toLocaleString()} recorded samples`;
+  document.getElementById('d-minmax').textContent = st.min != null ? `${fmtVal(st.min, spec)} / ${fmtVal(st.max, spec)}` : '--';
+  document.getElementById('d-range-lbl').textContent = `Window: ${activeRange.toUpperCase()}`;
+  const sign = st.delta > 0 ? '+' : '';
+  document.getElementById('d-delta').textContent = st.delta != null ? `${sign}${fmtVal(st.delta, spec)}` : '--';
+  document.getElementById('d-start-end').textContent = st.first != null ? `${fmtVal(st.first, spec)} → ${fmtVal(st.last, spec)}` : '--';
+
+  renderDetailChart(d.points, spec);
+
+  const rows = (d.table || []).map(p =>
+    `<tr><td>${(p.iso || '').replace('T', ' ')}</td><td><b>${fmtVal(p.v, spec)}</b></td></tr>`
+  ).join('');
+  document.getElementById('d-tbl').innerHTML = rows || '<tr><td colspan="2" class="soft">No samples recorded yet</td></tr>';
 }
 
 async function post(url, body) {
@@ -486,6 +738,12 @@ async function refresh() {
     `<tr><td>${(x.iso_time || '').replace('T',' ').slice(5,16)}</td><td>${x.cycle_count ?? '?'}/${x.rated_cycles ?? 1000}</td><td>${x.temp_c != null ? x.temp_c + '°C' : '--'}</td><td>${x.full_charge_mwh ? x.full_charge_mwh.toLocaleString() : '--'}</td><td>${x.design_capacity_mwh ? x.design_capacity_mwh.toLocaleString() : '--'}</td><td>${x.current_ma != null ? x.current_ma + ' mA' : '--'}</td><td class="soft">${x.adaptive_optimizer || '--'}</td></tr>`
   ).join('');
   document.getElementById('tbl-hp').innerHTML = hpRows || '<tr><td colspan="7" class="soft">No HP checks saved yet for this laptop</td></tr>';
+
+  if (activeMetric) {
+    document.getElementById('overview-view').style.display = 'none';
+    document.getElementById('detail-view').style.display = 'grid';
+    loadMetricDetail();
+  }
 }
 
 refresh();
@@ -594,6 +852,43 @@ def start_dashboard_server(
                     self._send_json(200, {"host_id": host_id, "heartbeat": hb, "metrics": metrics, "hosts": hosts})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/series":
+                try:
+                    qs = parse_qs(parsed.query)
+                    host_id = (qs.get("host") or ["local"])[0] or "local"
+                    metric = (qs.get("metric") or ["pct"])[0] or "pct"
+                    range_key = (qs.get("range") or ["all"])[0] or "all"
+                    cfg = load_cfg_fn(cfg_path)
+                    data = get_metric_series(cfg, host_id, metric, range_key=range_key)
+                    self._send_json(200, data)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/series.csv":
+                try:
+                    qs = parse_qs(parsed.query)
+                    host_id = (qs.get("host") or ["local"])[0] or "local"
+                    metric = (qs.get("metric") or ["pct"])[0] or "pct"
+                    range_key = (qs.get("range") or ["all"])[0] or "all"
+                    cfg = load_cfg_fn(cfg_path)
+                    data = get_metric_series(cfg, host_id, metric, range_key=range_key, max_points=100000)
+                    unit = data["spec"]["unit"]
+                    lines = [f"iso_time,{metric} ({unit})"] + [f"{p['iso']},{p['v']}" for p in data["points"]]
+                    raw = ("\n".join(lines) + "\n").encode("utf-8")
+                    fname = f"battery_{host_id}_{metric}_{range_key}.csv"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             self._send_json(404, {"error": "not found"})

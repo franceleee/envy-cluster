@@ -639,3 +639,118 @@ def compute_metrics(
             for r in chart_rows
         ],
     }
+
+
+METRIC_SPECS: dict[str, dict[str, Any]] = {
+    "pct": {"label": "Battery Charge", "column": "real_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#58a6ff"},
+    "full_mwh": {"label": "Pack Full Capacity", "column": "full_charge_mwh", "unit": "mWh", "scale": 1.0, "decimals": 0, "color": "#3fb950"},
+    "voltage_v": {"label": "Pack Voltage", "column": "voltage_mv", "unit": "V", "scale": 0.001, "decimals": 3, "color": "#d29922"},
+    "pkg_power_w": {"label": "Package Power", "column": "pkg_power_w", "unit": "W", "scale": 1.0, "decimals": 1, "color": "#bc8cff"},
+    "temp_c": {"label": "System Temperature", "column": "temp_c", "unit": "°C", "scale": 1.0, "decimals": 1, "color": "#f85149"},
+    "cpu_pct": {"label": "CPU Load", "column": "cpu_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#79c0ff"},
+    "mem_used_pct": {"label": "RAM Usage", "column": "mem_used_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#56d364"},
+}
+
+_RANGE_SECONDS: dict[str, Optional[float]] = {
+    "6h": 6 * 3600.0,
+    "24h": 24 * 3600.0,
+    "7d": 7 * 86400.0,
+    "30d": 30 * 86400.0,
+    "all": None,
+}
+
+
+def get_metric_series(
+    cfg: dict[str, Any],
+    host_id: Optional[str],
+    metric: str,
+    range_key: str = "all",
+    max_points: int = 600,
+) -> dict[str, Any]:
+    """Return long-term time series + summary stats for a single metric on a host."""
+    if metric not in METRIC_SPECS:
+        raise ValueError(f"Unknown metric '{metric}'. Supported: {', '.join(METRIC_SPECS)}")
+    spec = METRIC_SPECS[metric]
+    hid = _normalize_host_id(host_id)
+    now = time.time()
+    window_s = _RANGE_SECONDS.get(range_key, None)
+    cutoff = (now - window_s) if window_s is not None else None
+
+    raw_pts: list[dict[str, Any]] = []
+    hist_path = host_history_path(hid)
+    col = spec["column"]
+    scale = float(spec["scale"])
+    dec = int(spec["decimals"])
+
+    if hist_path.exists():
+        with hist_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for r in csv.DictReader(f):
+                ts = _to_float(r.get("timestamp"))
+                val = _to_float(r.get(col))
+                if ts is None or val is None:
+                    continue
+                if cutoff is not None and ts < cutoff:
+                    continue
+                scaled = round(val * scale, dec) if dec > 0 else int(round(val * scale))
+                raw_pts.append({"ts": ts, "iso": r.get("iso_time", ""), "v": scaled})
+
+    stats: dict[str, Any] = {
+        "count": len(raw_pts),
+        "min": None,
+        "avg": None,
+        "max": None,
+        "first": None,
+        "last": None,
+        "delta": None,
+        "span_hours": 0.0,
+    }
+    if raw_pts:
+        vals = [p["v"] for p in raw_pts]
+        stats["min"] = min(vals)
+        stats["max"] = max(vals)
+        avg_v = sum(vals) / len(vals)
+        stats["avg"] = round(avg_v, dec) if dec > 0 else int(round(avg_v))
+        stats["first"] = vals[0]
+        stats["last"] = vals[-1]
+        delta_v = vals[-1] - vals[0]
+        stats["delta"] = round(delta_v, dec) if dec > 0 else int(round(delta_v))
+        stats["span_hours"] = round(max(0.0, (raw_pts[-1]["ts"] - raw_pts[0]["ts"]) / 3600.0), 2)
+
+    # Downsample while preserving first, last, and bucket min/max peaks so spikes stay visible.
+    points = raw_pts
+    if len(raw_pts) > max_points and max_points >= 4:
+        buckets = max_points // 2
+        step = len(raw_pts) / buckets
+        sampled: list[dict[str, Any]] = [raw_pts[0]]
+        for i in range(buckets):
+            lo = int(i * step)
+            hi = min(len(raw_pts), int((i + 1) * step))
+            if lo >= hi:
+                continue
+            chunk = raw_pts[lo:hi]
+            p_min = min(chunk, key=lambda p: p["v"])
+            p_max = max(chunk, key=lambda p: p["v"])
+            pair = sorted([p_min, p_max], key=lambda p: p["ts"])
+            for p in pair:
+                if p["ts"] != sampled[-1]["ts"]:
+                    sampled.append(p)
+        if sampled[-1]["ts"] != raw_pts[-1]["ts"]:
+            sampled.append(raw_pts[-1])
+        points = sampled
+
+    # Recent/sampled table (up to 40 rows, newest first)
+    if len(raw_pts) <= 40:
+        table_pts = list(reversed(raw_pts))
+    else:
+        t_step = len(raw_pts) / 40
+        table_pts = list(reversed([raw_pts[int(i * t_step)] for i in range(39)] + [raw_pts[-1]]))
+
+    return {
+        "host_id": hid or "local",
+        "metric": metric,
+        "range": range_key,
+        "spec": {k: spec[k] for k in ("label", "unit", "decimals", "color")},
+        "stats": stats,
+        "points": points,
+        "table": table_pts,
+    }
