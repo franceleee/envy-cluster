@@ -48,6 +48,19 @@
     "directory": "G:\\My Drive\\Battery Monitor backups",
     "interval_minutes": 60
   },
+  "electricity": {
+    "utility": "LADWP",
+    "plan": "R-1A",
+    "marginal_tier": 2,
+    "city_tax_pct": 10.0,
+    "base_system_watts": 6.0,
+    "adapter_efficiency": 0.85,
+    "high_season_months": [6, 7, 8, 9],
+    "rates_r1a": {
+      "low_season": { "1": 0.2729, "2": 0.3315, "3": 0.3315 },
+      "high_season": { "1": 0.2641, "2": 0.3227, "3": 0.4097 }
+    }
+  },
   "baseline": {
     "design_capacity_mwh": 51000,
     "baseline_full_charge_mwh": 44250,

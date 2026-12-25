@@ -12,6 +12,8 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from tracker import (
+    compute_cluster_energy_cost,
+    compute_energy_cost,
     compute_metrics,
     get_metric_series,
     host_heartbeat_path,
@@ -180,6 +182,14 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi" id="k-temp">--</div>
       <div class="soft" id="k-temp-sub">--</div>
     </div>
+    <div class="card clickable" onclick="openEnergyView()">
+      <div class="card-head">
+        <div class="soft">Energy &amp; Cost <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>LADWP R-1A Seasonal Estimate:</b> Integrates actual recorded package watts + 6 W board/screen overhead at 85% charger efficiency using LADWP R-1A Low/High season rates + 10% LA City tax. Click for Tier 1/2/3 &amp; cluster totals.</span></span></div>
+        <span class="drill-hint">Breakdown &rarr;</span>
+      </div>
+      <div class="kpi" id="k-cost">--</div>
+      <div class="soft" id="k-cost-sub">--</div>
+    </div>
   </div>
 
   <div class="card">
@@ -315,12 +325,84 @@ DASHBOARD_HTML = r"""<!doctype html>
       </table>
     </div>
   </section>
+
+  <section id="energy-view" style="display:none;gap:16px">
+    <div class="detail-bar">
+      <div class="row">
+        <button onclick="closeEnergyView()">&larr; Back</button>
+        <h2 id="e-title" style="margin:0;font-size:17px">Energy &amp; LADWP Cost Breakdown</h2>
+      </div>
+      <div class="row">
+        <div class="pill-group" id="e-tiers">
+          <button type="button" class="pill-btn" data-tier="1" onclick="setEnergyTier(1)">Tier 1</button>
+          <button type="button" class="pill-btn" data-tier="2" onclick="setEnergyTier(2)">Tier 2</button>
+          <button type="button" class="pill-btn" data-tier="3" onclick="setEnergyTier(3)">Tier 3</button>
+        </div>
+        <div class="pill-group" id="e-ranges">
+          <button type="button" class="pill-btn" data-range="6h" onclick="setEnergyRange('6h')">6h</button>
+          <button type="button" class="pill-btn" data-range="24h" onclick="setEnergyRange('24h')">24h</button>
+          <button type="button" class="pill-btn" data-range="7d" onclick="setEnergyRange('7d')">7d</button>
+          <button type="button" class="pill-btn" data-range="30d" onclick="setEnergyRange('30d')">30d</button>
+          <button type="button" class="pill-btn" data-range="all" onclick="setEnergyRange('all')">All</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="soft">Est. Wall Energy Used</div>
+        <div class="kpi" id="e-kwh">--</div>
+        <div class="soft" id="e-pkg-wh">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Estimated Cost (LADWP)</div>
+        <div class="kpi" id="e-cost">--</div>
+        <div class="soft" id="e-rate">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Projected Monthly</div>
+        <div class="kpi" id="e-proj">--</div>
+        <div class="soft" id="e-proj-sub">--</div>
+      </div>
+      <div class="card">
+        <div class="soft">Combined Cluster (All Laptops)</div>
+        <div class="kpi" id="e-cluster">--</div>
+        <div class="soft" id="e-cluster-sub">--</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <h2 style="margin:0">Cumulative Wall Energy (kWh) &amp; Cost ($)</h2>
+        <div class="legend">
+          <span><i class="swatch" style="background:#3fb950"></i>Cumulative Cost ($)</span>
+          <span><i class="swatch" style="background:#bc8cff"></i>Cumulative Energy (kWh)</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="e-chart" class="tall" viewBox="0 0 1000 300" preserveAspectRatio="none"></svg>
+        <div id="e-tip" class="chart-tip"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>LADWP R-1A Seasonal Breakdown &amp; Model</h2>
+      <table>
+        <thead><tr><th>Season</th><th>Months</th><th>Wall kWh</th><th>Est. Cost</th></tr></thead>
+        <tbody id="e-tbl"></tbody>
+      </table>
+      <div class="soft" id="e-note" style="margin-top:10px"></div>
+    </div>
+  </section>
 </main>
 <script>
 const hashParts = (location.hash || '').replace(/^#/, '').split('/');
 let selectedHost = hashParts[0] || sessionStorage.getItem('bm_host') || 'local';
-let activeMetric = hashParts[1] || null;
+let activeMetric = (hashParts[1] && hashParts[1] !== 'energy') ? hashParts[1] : null;
+let energyViewOpen = hashParts[1] === 'energy';
 let activeRange = 'all';
+let energyRange = 'all';
+let energyTier = 2;
 let bandLoaded = false;
 let lastDetailSeries = null;
 
@@ -338,8 +420,8 @@ function tipHtml(text) {
 }
 
 function syncHash() {
-  const h = activeMetric ? `#${selectedHost}/${activeMetric}` : `#${selectedHost}`;
-  history.replaceState(null, '', h);
+  const suffix = energyViewOpen ? '/energy' : (activeMetric ? `/${activeMetric}` : '');
+  history.replaceState(null, '', `#${selectedHost}${suffix}`);
 }
 
 function selectHost(id) {
@@ -351,9 +433,11 @@ function selectHost(id) {
 }
 
 function openMetric(metric) {
+  energyViewOpen = false;
   activeMetric = metric;
   syncHash();
   document.getElementById('overview-view').style.display = 'none';
+  document.getElementById('energy-view').style.display = 'none';
   document.getElementById('detail-view').style.display = 'grid';
   loadMetricDetail();
 }
@@ -364,6 +448,136 @@ function closeMetric() {
   document.getElementById('detail-view').style.display = 'none';
   document.getElementById('overview-view').style.display = 'grid';
   refresh();
+}
+
+function openEnergyView() {
+  activeMetric = null;
+  energyViewOpen = true;
+  syncHash();
+  document.getElementById('overview-view').style.display = 'none';
+  document.getElementById('detail-view').style.display = 'none';
+  document.getElementById('energy-view').style.display = 'grid';
+  loadEnergyDetail();
+}
+
+function closeEnergyView() {
+  energyViewOpen = false;
+  syncHash();
+  document.getElementById('energy-view').style.display = 'none';
+  document.getElementById('overview-view').style.display = 'grid';
+  refresh();
+}
+
+function setEnergyRange(r) {
+  energyRange = r;
+  if (energyViewOpen) loadEnergyDetail();
+}
+
+function setEnergyTier(t) {
+  energyTier = t;
+  if (energyViewOpen) loadEnergyDetail();
+}
+
+function renderEnergyChart(pts) {
+  const svg = document.getElementById('e-chart');
+  const tip = document.getElementById('e-tip');
+  tip.style.display = 'none';
+  if (!pts || pts.length < 2) {
+    svg.innerHTML = '<text x="24" y="150" fill="#8b949e">Collecting power samples to integrate cumulative kWh &amp; cost...</text>';
+    return;
+  }
+  const W = 1000, H = 300, padL = 62, padR = 62, padT = 18, padB = 28;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const t0 = pts[0].ts, t1 = Math.max(t0 + 60, pts[pts.length - 1].ts);
+  const maxCost = Math.max(0.01, pts[pts.length - 1].cost * 1.1);
+  const maxKwh = Math.max(0.01, pts[pts.length - 1].kwh * 1.1);
+  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
+  const yc = c => padT + (1 - c / maxCost) * ch;
+  const yk = k => padT + (1 - k / maxKwh) * ch;
+
+  let out = '';
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const yg = padT + (1 - frac) * ch;
+    out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
+    out += `<text x="6" y="${yg+4}" fill="#3fb950" font-size="11">$${(maxCost * frac).toFixed(2)}</text>`;
+    out += `<text x="${W-padR+6}" y="${yg+4}" fill="#bc8cff" font-size="10">${(maxKwh * frac).toFixed(2)} kWh</text>`;
+  }
+  const cPts = pts.map(p => `${x(p.ts).toFixed(1)},${yc(p.cost).toFixed(1)}`).join(' ');
+  const kPts = pts.map(p => `${x(p.ts).toFixed(1)},${yk(p.kwh).toFixed(1)}`).join(' ');
+  const areaPts = `${x(pts[0].ts).toFixed(1)},${(padT+ch).toFixed(1)} ${cPts} ${x(pts[pts.length-1].ts).toFixed(1)},${(padT+ch).toFixed(1)}`;
+  out += `<polygon fill="#3fb950" fill-opacity="0.10" points="${areaPts}" />`;
+  out += `<polyline fill="none" stroke="#bc8cff" stroke-width="1.8" stroke-dasharray="5,4" points="${kPts}" />`;
+  out += `<polyline fill="none" stroke="#3fb950" stroke-width="2.4" points="${cPts}" />`;
+  out += `<line id="e-xhair" x1="0" y1="${padT}" x2="0" y2="${padT+ch}" stroke="#8b949e" stroke-dasharray="3,3" style="display:none" />`;
+  out += `<circle id="e-dot" cx="0" cy="0" r="4.5" fill="#3fb950" stroke="#0d1117" stroke-width="2" style="display:none" />`;
+
+  const fmtT = ts => new Date(ts * 1000).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+  out += `<text x="${padL}" y="${H-8}" fill="#8b949e" font-size="11">${fmtT(t0)}</text>`;
+  out += `<text x="${W-padR}" y="${H-8}" fill="#8b949e" font-size="11" text-anchor="end">${fmtT(t1)}</text>`;
+  svg.innerHTML = out;
+
+  svg.onmousemove = ev => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    const targetTs = t0 + Math.max(0, Math.min(1, (relX - padL) / cw)) * (t1 - t0);
+    let best = pts[0], bestDist = Math.abs(pts[0].ts - targetTs);
+    for (let i = 1; i < pts.length; i++) {
+      const dist = Math.abs(pts[i].ts - targetTs);
+      if (dist < bestDist) { bestDist = dist; best = pts[i]; }
+    }
+    const cx = x(best.ts), cy = yc(best.cost);
+    const xh = document.getElementById('e-xhair');
+    const dot = document.getElementById('e-dot');
+    if (xh && dot) {
+      xh.setAttribute('x1', cx); xh.setAttribute('x2', cx); xh.style.display = 'block';
+      dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.style.display = 'block';
+    }
+    tip.innerHTML = `<b>$${best.cost.toFixed(3)}</b> · ${best.kwh.toFixed(3)} kWh<br><span class="soft">${fmtT(best.ts)} · ${best.wall_w} W wall</span>`;
+    tip.style.display = 'block';
+    const px = (cx / W) * rect.width;
+    const py = (cy / H) * rect.height;
+    tip.style.left = `${Math.min(rect.width - 180, Math.max(8, px + 12))}px`;
+    tip.style.top = `${Math.max(8, py - 42)}px`;
+  };
+  svg.onmouseleave = () => {
+    tip.style.display = 'none';
+    const xh = document.getElementById('e-xhair');
+    const dot = document.getElementById('e-dot');
+    if (xh) xh.style.display = 'none';
+    if (dot) dot.style.display = 'none';
+  };
+}
+
+async function loadEnergyDetail() {
+  if (!energyViewOpen) return;
+  document.querySelectorAll('#e-ranges .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.range === energyRange));
+  document.querySelectorAll('#e-tiers .pill-btn').forEach(b => b.classList.toggle('active', Number(b.dataset.tier) === energyTier));
+
+  const r = await fetch(`/api/energy?host=${encodeURIComponent(selectedHost)}&range=${encodeURIComponent(energyRange)}&tier=${energyTier}`);
+  const d = await r.json();
+  if (!r.ok) return;
+  const e = d.energy;
+  const cl = d.cluster;
+
+  document.getElementById('e-title').textContent = `Energy & ${e.utility} ${e.plan} Cost (Tier ${e.tier})`;
+  document.getElementById('e-kwh').textContent = `${e.wall_kwh.toFixed(3)} kWh`;
+  document.getElementById('e-pkg-wh').textContent = `CPU Pkg: ${e.pkg_wh.toFixed(1)} Wh · Wall: ${e.wall_wh.toFixed(1)} Wh (${e.monitored_hours}h monitored)`;
+  document.getElementById('e-cost').textContent = `$${e.cost_usd.toFixed(3)}`;
+  document.getElementById('e-rate').textContent = `${e.current_season} · $${e.current_rate_effective.toFixed(3)}/kWh (incl. ${e.city_tax_pct}% LA tax)`;
+  document.getElementById('e-proj').textContent = e.proj_month_cost_usd != null ? `$${e.proj_month_cost_usd.toFixed(2)} / mo` : '--';
+  document.getElementById('e-proj-sub').textContent = e.proj_month_kwh != null ? `${e.proj_month_kwh.toFixed(1)} kWh/mo · avg ${e.avg_wall_w} W wall (${e.avg_pkg_w} W pkg)` : 'Collecting samples...';
+  document.getElementById('e-cluster').textContent = `$${cl.proj_month_cost_usd.toFixed(2)} / mo`;
+  document.getElementById('e-cluster-sub').textContent = `Recorded (${energyRange}): ${cl.wall_kwh.toFixed(3)} kWh ($${cl.cost_usd.toFixed(3)}) across ${cl.hosts_count} laptops`;
+
+  renderEnergyChart(e.points);
+
+  const s = e.seasons || {};
+  document.getElementById('e-tbl').innerHTML = [
+    `<tr><td><b>Low Season</b></td><td>Oct 1 – May 31</td><td>${(s.low_kwh || 0).toFixed(4)} kWh</td><td><b>$${(s.low_cost_usd || 0).toFixed(4)}</b></td></tr>`,
+    `<tr><td><b>High Season</b></td><td>Jun 1 – Sep 30</td><td>${(s.high_kwh || 0).toFixed(4)} kWh</td><td><b>$${(s.high_cost_usd || 0).toFixed(4)}</b></td></tr>`,
+  ].join('');
+  document.getElementById('e-note').textContent = `Wall power model: (RAPL Package W + ${e.base_system_watts} W board/screen/SSD overhead) ÷ ${Math.round(e.adapter_efficiency * 100)}% adapter efficiency. Pre-tax ${e.utility} ${e.plan} Tier ${e.tier} rate: $${e.current_rate_pre_tax.toFixed(4)}/kWh + ${e.city_tax_pct}% LA City tax = $${e.current_rate_effective.toFixed(4)}/kWh.`;
 }
 
 function setRange(r) {
@@ -708,6 +922,13 @@ async function refresh() {
   document.getElementById('k-temp').textContent = t.temp_c != null ? `${t.temp_c.toFixed(1)} °C` : '--';
   document.getElementById('k-temp-sub').textContent = `24h avg ${m.temp_avg_c_24h ?? '--'}° · max ${m.temp_max_c_24h ?? '--'}° · CPU ${hb.cpu_pct ?? '?'}% · RAM ${t.mem_used_pct ?? '--'}%`;
 
+  const en = m.energy || {};
+  const en24 = m.energy_24h || {};
+  document.getElementById('k-cost').textContent = en.proj_month_cost_usd != null ? `$${en.proj_month_cost_usd.toFixed(2)}/mo` : '--';
+  document.getElementById('k-cost-sub').textContent = en.wall_kwh != null
+    ? `Total ${en.wall_kwh.toFixed(3)} kWh ($${en.cost_usd.toFixed(2)}) · 24h ${en24.wall_kwh != null ? en24.wall_kwh.toFixed(3) : '0.000'} kWh · ${en.utility || 'LADWP'} T${en.tier || 2}`
+    : 'Collecting power samples...';
+
   renderChart(m.chart, m.band, monitorOnly);
   renderSysChart(m.chart);
 
@@ -739,8 +960,14 @@ async function refresh() {
   ).join('');
   document.getElementById('tbl-hp').innerHTML = hpRows || '<tr><td colspan="7" class="soft">No HP checks saved yet for this laptop</td></tr>';
 
-  if (activeMetric) {
+  if (energyViewOpen) {
     document.getElementById('overview-view').style.display = 'none';
+    document.getElementById('detail-view').style.display = 'none';
+    document.getElementById('energy-view').style.display = 'grid';
+    loadEnergyDetail();
+  } else if (activeMetric) {
+    document.getElementById('overview-view').style.display = 'none';
+    document.getElementById('energy-view').style.display = 'none';
     document.getElementById('detail-view').style.display = 'grid';
     loadMetricDetail();
   }
@@ -850,6 +1077,21 @@ def start_dashboard_server(
                     metrics = compute_metrics(cfg, host_id=host_id)
                     hosts = _build_fleet_summary(cfg, heartbeat_path)
                     self._send_json(200, {"host_id": host_id, "heartbeat": hb, "metrics": metrics, "hosts": hosts})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/energy":
+                try:
+                    qs = parse_qs(parsed.query)
+                    host_id = (qs.get("host") or ["local"])[0] or "local"
+                    range_key = (qs.get("range") or ["all"])[0] or "all"
+                    tier_raw = (qs.get("tier") or [None])[0]
+                    tier = int(tier_raw) if tier_raw in ("1", "2", "3") else None
+                    cfg = load_cfg_fn(cfg_path)
+                    energy = compute_energy_cost(cfg, host_id=host_id, range_key=range_key, tier_override=tier)
+                    cluster = compute_cluster_energy_cost(cfg, range_key=range_key, tier_override=tier)
+                    self._send_json(200, {"host_id": host_id, "energy": energy, "cluster": cluster})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return

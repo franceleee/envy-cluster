@@ -608,6 +608,8 @@ def compute_metrics(
         "temp_max_c_24h": round(max(temp_24h), 1) if temp_24h else None,
         "temp_min_c_24h": round(min(temp_24h), 1) if temp_24h else None,
         "mem_avg_pct_24h": round(sum(mem_24h) / len(mem_24h), 1) if mem_24h else None,
+        "energy": compute_energy_cost(cfg, host_id=hid, range_key="all", include_points=False),
+        "energy_24h": compute_energy_cost(cfg, host_id=hid, range_key="24h", include_points=False),
         "workload_override_pct_24h": round((wl_samples / total_samples_24h) * 100.0, 1) if total_samples_24h else 0.0,
         "band": {"low_pct": low_pct, "high_pct": high_pct},
         "efficiency": {
@@ -805,3 +807,190 @@ def sync_history_backups(cfg: dict[str, Any], local_host_name: Optional[str] = N
         tmp.replace(dst)
         synced.append(dst.name)
     return synced
+
+
+DEFAULT_ELECTRICITY_CFG: dict[str, Any] = {
+    "utility": "LADWP",
+    "plan": "R-1A",
+    "marginal_tier": 2,
+    "city_tax_pct": 10.0,
+    "base_system_watts": 6.0,
+    "adapter_efficiency": 0.85,
+    "high_season_months": [6, 7, 8, 9],
+    "rates_r1a": {
+        "low_season": {"1": 0.2729, "2": 0.3315, "3": 0.3315},
+        "high_season": {"1": 0.2641, "2": 0.3227, "3": 0.4097},
+    },
+}
+
+
+def ladwp_rate_for_timestamp(
+    ts: float,
+    elec_cfg: Optional[dict[str, Any]] = None,
+    tier_override: Optional[int] = None,
+) -> tuple[float, str, float]:
+    """Return (effective_usd_per_kwh, season_key, pre_tax_usd_per_kwh) for a timestamp under LADWP R-1A."""
+    ec = {**DEFAULT_ELECTRICITY_CFG, **(elec_cfg or {})}
+    tier = int(tier_override if tier_override in (1, 2, 3) else ec.get("marginal_tier", 2))
+    tier = max(1, min(3, tier))
+    high_months = set(int(m) for m in (ec.get("high_season_months") or [6, 7, 8, 9]))
+    month = datetime.fromtimestamp(ts).month
+    season = "high_season" if month in high_months else "low_season"
+    rates = (ec.get("rates_r1a") or DEFAULT_ELECTRICITY_CFG["rates_r1a"]).get(season, {})
+    base_rate = float(rates.get(str(tier), rates.get("2", 0.3315)))
+    tax_mult = 1.0 + (float(ec.get("city_tax_pct", 10.0)) / 100.0)
+    return round(base_rate * tax_mult, 5), season, round(base_rate, 5)
+
+
+def compute_energy_cost(
+    cfg: dict[str, Any],
+    host_id: Optional[str] = None,
+    range_key: str = "all",
+    tier_override: Optional[int] = None,
+    include_points: bool = True,
+    max_points: int = 400,
+) -> dict[str, Any]:
+    """Integrate actual recorded package + estimated wall energy (Wh/kWh) and LADWP R-1A seasonal cost."""
+    ec = {**DEFAULT_ELECTRICITY_CFG, **(cfg.get("electricity") or {})}
+    tier = int(tier_override if tier_override in (1, 2, 3) else ec.get("marginal_tier", 2))
+    tier = max(1, min(3, tier))
+    base_w = float(ec.get("base_system_watts", 6.0))
+    eff = max(0.5, min(1.0, float(ec.get("adapter_efficiency", 0.85))))
+
+    hid = _normalize_host_id(host_id)
+    now = time.time()
+    window_s = _RANGE_SECONDS.get(range_key, None)
+    cutoff = (now - window_s) if window_s is not None else None
+
+    hist_path = host_history_path(hid)
+    raw_rows: list[tuple[float, str, float]] = []
+    if hist_path.exists():
+        with hist_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for r in csv.DictReader(f):
+                ts = _to_float(r.get("timestamp"))
+                pw = _to_float(r.get("pkg_power_w"))
+                if ts is None or pw is None:
+                    continue
+                if cutoff is not None and ts < cutoff:
+                    continue
+                raw_rows.append((ts, r.get("iso_time", ""), pw))
+
+    pkg_wh = 0.0
+    wall_wh = 0.0
+    cost_usd = 0.0
+    high_kwh = 0.0
+    low_kwh = 0.0
+    high_cost = 0.0
+    low_cost = 0.0
+    monitored_s = 0.0
+    cum_points: list[dict[str, Any]] = []
+
+    if raw_rows:
+        t0, iso0, pw0 = raw_rows[0]
+        if include_points:
+            cum_points.append({"ts": t0, "iso": iso0, "kwh": 0.0, "cost": 0.0, "wall_w": round((pw0 + base_w) / eff, 1)})
+        for i in range(1, len(raw_rows)):
+            t_prev, _, pw_prev = raw_rows[i - 1]
+            t_cur, iso_cur, pw_cur = raw_rows[i]
+            dt_s = t_cur - t_prev
+            if 0 < dt_s < 600:
+                dt_h = dt_s / 3600.0
+                avg_pkg_w = (pw_prev + pw_cur) / 2.0
+                avg_wall_w = (avg_pkg_w + base_w) / eff
+                d_pkg_wh = avg_pkg_w * dt_h
+                d_wall_wh = avg_wall_w * dt_h
+                d_wall_kwh = d_wall_wh / 1000.0
+                eff_rate, season, _ = ladwp_rate_for_timestamp(t_cur, ec, tier_override=tier)
+                d_cost = d_wall_kwh * eff_rate
+
+                pkg_wh += d_pkg_wh
+                wall_wh += d_wall_wh
+                cost_usd += d_cost
+                monitored_s += dt_s
+                if season == "high_season":
+                    high_kwh += d_wall_kwh
+                    high_cost += d_cost
+                else:
+                    low_kwh += d_wall_kwh
+                    low_cost += d_cost
+            if include_points:
+                cum_points.append(
+                    {
+                        "ts": t_cur,
+                        "iso": iso_cur,
+                        "kwh": round(wall_wh / 1000.0, 4),
+                        "cost": round(cost_usd, 4),
+                        "wall_w": round((pw_cur + base_w) / eff, 1),
+                    }
+                )
+
+    monitored_h = monitored_s / 3600.0
+    avg_pkg_w = (pkg_wh / monitored_h) if monitored_h > 0 else None
+    avg_wall_w = (wall_wh / monitored_h) if monitored_h > 0 else None
+    cur_rate, cur_season, cur_base_rate = ladwp_rate_for_timestamp(now, ec, tier_override=tier)
+
+    # Project monthly (730 h) from actual average wall draw at current seasonal rate
+    proj_month_kwh = round((avg_wall_w * 730.0) / 1000.0, 2) if avg_wall_w is not None else None
+    proj_month_cost = round(proj_month_kwh * cur_rate, 2) if proj_month_kwh is not None else None
+
+    if include_points and len(cum_points) > max_points:
+        step = len(cum_points) / max_points
+        cum_points = [cum_points[int(i * step)] for i in range(max_points - 1)] + [cum_points[-1]]
+
+    out: dict[str, Any] = {
+        "host_id": hid or "local",
+        "range": range_key,
+        "utility": ec.get("utility", "LADWP"),
+        "plan": ec.get("plan", "R-1A"),
+        "tier": tier,
+        "city_tax_pct": float(ec.get("city_tax_pct", 10.0)),
+        "current_season": "High Season (Jun–Sep)" if cur_season == "high_season" else "Low Season (Oct–May)",
+        "current_rate_pre_tax": cur_base_rate,
+        "current_rate_effective": cur_rate,
+        "base_system_watts": base_w,
+        "adapter_efficiency": eff,
+        "samples": len(raw_rows),
+        "monitored_hours": round(monitored_h, 2),
+        "pkg_wh": round(pkg_wh, 1),
+        "wall_wh": round(wall_wh, 1),
+        "wall_kwh": round(wall_wh / 1000.0, 4),
+        "cost_usd": round(cost_usd, 4),
+        "avg_pkg_w": round(avg_pkg_w, 1) if avg_pkg_w is not None else None,
+        "avg_wall_w": round(avg_wall_w, 1) if avg_wall_w is not None else None,
+        "proj_month_kwh": proj_month_kwh,
+        "proj_month_cost_usd": proj_month_cost,
+        "seasons": {
+            "low_kwh": round(low_kwh, 4),
+            "low_cost_usd": round(low_cost, 4),
+            "high_kwh": round(high_kwh, 4),
+            "high_cost_usd": round(high_cost, 4),
+        },
+    }
+    if include_points:
+        out["points"] = cum_points
+    return out
+
+
+def compute_cluster_energy_cost(
+    cfg: dict[str, Any],
+    range_key: str = "all",
+    tier_override: Optional[int] = None,
+) -> dict[str, Any]:
+    """Sum wall kWh, actual USD cost, and projected monthly cost across local + all remote hosts."""
+    host_ids: list[str] = ["local"]
+    for rc in cfg.get("remote_hosts", []) or []:
+        rid = str(rc.get("id") or rc.get("ssh_alias") or "remote")
+        host_ids.append(rid)
+
+    per_host = [compute_energy_cost(cfg, host_id=h, range_key=range_key, tier_override=tier_override, include_points=False) for h in host_ids]
+    total_kwh = sum(x["wall_kwh"] for x in per_host)
+    total_cost = sum(x["cost_usd"] for x in per_host)
+    proj_kwh = sum(x["proj_month_kwh"] or 0.0 for x in per_host)
+    proj_cost = sum(x["proj_month_cost_usd"] or 0.0 for x in per_host)
+    return {
+        "hosts_count": len(per_host),
+        "wall_kwh": round(total_kwh, 4),
+        "cost_usd": round(total_cost, 4),
+        "proj_month_kwh": round(proj_kwh, 2),
+        "proj_month_cost_usd": round(proj_cost, 2),
+    }

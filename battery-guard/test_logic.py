@@ -1,5 +1,6 @@
 """Unit tests for Battery Guard decision engine and telemetry parsing."""
 
+from datetime import datetime
 import unittest
 
 from battery_guard import (
@@ -10,7 +11,7 @@ from battery_guard import (
     evaluate_calibration,
 )
 from telemetry import BatteryTelemetry, _encode_ps_command, parse_wmi_payload
-from tracker import host_heartbeat_path, host_history_path, host_hp_checks_path, parse_hp_check
+from tracker import host_heartbeat_path, host_history_path, host_hp_checks_path, ladwp_rate_for_timestamp, parse_hp_check
 
 
 def make_telem(pct: float, power_online: bool = True) -> BatteryTelemetry:
@@ -208,6 +209,19 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertEqual(host_heartbeat_path("worker").name, "heartbeat_worker.json")
         enc = _encode_ps_command("Write-Output 'ok'")
         self.assertTrue(len(enc) > 0 and enc.isascii())
+
+    def test_ladwp_seasonal_rates(self) -> None:
+        dec_ts = datetime(2026, 12, 24, 15, 0).timestamp()
+        jul_ts = datetime(2026, 7, 15, 15, 0).timestamp()
+        eff_dec, season_dec, pre_dec = ladwp_rate_for_timestamp(dec_ts, tier_override=2)
+        self.assertEqual(season_dec, "low_season")
+        self.assertAlmostEqual(pre_dec, 0.3315, places=4)
+        self.assertAlmostEqual(eff_dec, 0.3315 * 1.10, places=4)
+
+        eff_jul3, season_jul, pre_jul3 = ladwp_rate_for_timestamp(jul_ts, tier_override=3)
+        self.assertEqual(season_jul, "high_season")
+        self.assertAlmostEqual(pre_jul3, 0.4097, places=4)
+        self.assertAlmostEqual(eff_jul3, 0.4097 * 1.10, places=4)
 
 
 if __name__ == "__main__":
