@@ -35,6 +35,7 @@ from tracker import (
     save_calibration_state,
     save_hp_check,
     start_calibration,
+    sync_history_backups,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -446,9 +447,11 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
     cpu_sampler = CpuLoadSampler()
     cpu_window: deque[float] = deque(maxlen=2)
     last_history_ts = 0.0
+    last_backup_ts = 0.0
     last_logged_plug: Optional[bool] = None
     last_logged_ac: Optional[bool] = None
     last_logged_mode: Optional[str] = None
+    active_cfg = cfg
 
     backfilled = backfill_history_from_log()
     if backfilled:
@@ -506,6 +509,7 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
                 mtime = cfg_path.stat().st_mtime
                 if mtime != last_cfg_mtime:
                     new_cfg = load_config(cfg_path)
+                    active_cfg = new_cfg
                     thresholds, workload_cfg, interval_s, refresh_s = parse_runtime_settings(new_cfg)
                     monitor_only = bool(new_cfg.get("monitor_only", False))
                     plug_cfg = PlugConfig.from_dict(new_cfg["plug"]) if new_cfg.get("plug") else None
@@ -683,6 +687,20 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
             monitor_only=monitor_only,
             online=True,
         )
+
+        # Periodic in-place backup of one CSV per computer to Google Drive (or configured folder).
+        bcfg = active_cfg.get("backup") or {}
+        if bcfg.get("enabled", False):
+            b_interval_s = max(300, int(bcfg.get("interval_minutes", 60)) * 60)
+            if last_backup_ts == 0.0 or (now - last_backup_ts) >= b_interval_s:
+                try:
+                    synced = sync_history_backups(active_cfg, local_host_name=socket.gethostname())
+                    if synced:
+                        log.info("Synced history backups (%s) -> %s", ", ".join(synced), bcfg.get("directory"))
+                    last_backup_ts = now
+                except Exception as exc:
+                    log.warning("History backup skipped: %s", exc)
+                    last_backup_ts = now
 
         if once:
             return 0

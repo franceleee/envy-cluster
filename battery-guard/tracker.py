@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shutil
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -754,3 +756,52 @@ def get_metric_series(
         "points": points,
         "table": table_pts,
     }
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", name.strip()).strip(" .")
+    return cleaned or "host"
+
+
+def sync_history_backups(cfg: dict[str, Any], local_host_name: Optional[str] = None) -> list[str]:
+    """Copy each laptop's full history CSV into one in-place file per computer in the backup folder."""
+    bcfg = cfg.get("backup") or {}
+    if not bcfg.get("enabled", False):
+        return []
+    dir_raw = str(bcfg.get("directory") or "").strip()
+    if not dir_raw:
+        return []
+
+    dest_dir = Path(dir_raw)
+    # Fail softly if the drive (e.g. G:\ for Google Drive) isn't currently mounted.
+    if dest_dir.anchor and not Path(dest_dir.anchor).exists():
+        raise FileNotFoundError(f"Backup drive not mounted: {dest_dir.anchor}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    targets: list[tuple[Optional[str], str]] = [
+        ("local", str(local_host_name or cfg.get("target_host") or socket.gethostname())),
+    ]
+    for rc in cfg.get("remote_hosts", []) or []:
+        rid = str(rc.get("id") or rc.get("ssh_alias") or "remote")
+        rname = str(rc.get("name") or rid)
+        hb_path = host_heartbeat_path(rid)
+        if hb_path.exists():
+            try:
+                rhb = json.loads(hb_path.read_text(encoding="utf-8"))
+                if rhb.get("host"):
+                    rname = str(rhb["host"])
+            except Exception:
+                pass
+        targets.append((rid, rname))
+
+    synced: list[str] = []
+    for hid, display_name in targets:
+        src = host_history_path(hid)
+        if not src.exists() or src.stat().st_size == 0:
+            continue
+        dst = dest_dir / f"{_safe_filename(display_name)}.csv"
+        tmp = dest_dir / f".{_safe_filename(display_name)}.csv.tmp"
+        shutil.copyfile(src, tmp)
+        tmp.replace(dst)
+        synced.append(dst.name)
+    return synced
