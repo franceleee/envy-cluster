@@ -36,6 +36,9 @@ HISTORY_FIELDS = [
     "mode",
     "action",
     "reason",
+    "pkg_power_w",
+    "temp_c",
+    "mem_used_pct",
 ]
 
 
@@ -73,6 +76,24 @@ def ensure_history_header(host_id: Optional[str] = None) -> None:
         with path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
             writer.writeheader()
+        return
+
+    # Upgrade legacy CSV header in-place if new telemetry columns were added.
+    with path.open("r", newline="", encoding="utf-8", errors="ignore") as f:
+        first_line = f.readline().strip()
+    existing_cols = [c.strip() for c in first_line.split(",") if c.strip()]
+    if existing_cols == HISTORY_FIELDS:
+        return
+
+    with path.open("r", newline="", encoding="utf-8", errors="ignore") as f:
+        old_rows = list(csv.DictReader(f))
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
+        writer.writeheader()
+        for r in old_rows:
+            writer.writerow({k: r.get(k, "") for k in HISTORY_FIELDS})
+    tmp.replace(path)
 
 
 def append_history(row: dict[str, Any], host_id: Optional[str] = None) -> None:
@@ -386,6 +407,9 @@ def compute_metrics(
                         "mode": r.get("mode", "auto"),
                         "action": r.get("action", ""),
                         "reason": r.get("reason", ""),
+                        "pkg_power_w": _to_float(r.get("pkg_power_w")),
+                        "temp_c": _to_float(r.get("temp_c")),
+                        "mem_used_pct": _to_float(r.get("mem_used_pct")),
                     }
                 )
 
@@ -398,6 +422,10 @@ def compute_metrics(
     discharge_legs_min: list[float] = []
     voltages: list[int] = []
     float_voltages: list[int] = []
+    power_24h: list[float] = []
+    temp_24h: list[float] = []
+    mem_24h: list[float] = []
+    energy_wh_24h = 0.0
     wl_samples = 0
     ac_samples_24h = 0
     total_samples_24h = 0
@@ -420,9 +448,18 @@ def compute_metrics(
                 wl_samples += 1
             if r["ac"] is True:
                 ac_samples_24h += 1
+            if r["pkg_power_w"] is not None:
+                power_24h.append(r["pkg_power_w"])
+            if r["temp_c"] is not None:
+                temp_24h.append(r["temp_c"])
+            if r["mem_used_pct"] is not None:
+                mem_24h.append(r["mem_used_pct"])
 
         if prev is not None:
             dt_s = r["ts"] - prev["ts"]
+            if 0 < dt_s < 600 and (now - r["ts"]) <= 86400 and r["pkg_power_w"] is not None and prev["pkg_power_w"] is not None:
+                avg_w = (r["pkg_power_w"] + prev["pkg_power_w"]) / 2.0
+                energy_wh_24h += avg_w * (dt_s / 3600.0)
             if 0 < dt_s < 3600 and r["rem_mwh"] is not None and prev["rem_mwh"] is not None:
                 diff = r["rem_mwh"] - prev["rem_mwh"]
                 if diff < 0:
@@ -562,6 +599,13 @@ def compute_metrics(
         "voltage_max_mv": max(voltages) if voltages else None,
         "voltage_float_avg_mv": round(sum(float_voltages) / len(float_voltages)) if float_voltages else None,
         "ac_pct_24h": round((ac_samples_24h / total_samples_24h) * 100.0, 1) if total_samples_24h else None,
+        "power_avg_w_24h": round(sum(power_24h) / len(power_24h), 1) if power_24h else None,
+        "power_max_w_24h": round(max(power_24h), 1) if power_24h else None,
+        "energy_wh_24h": round(energy_wh_24h, 1) if power_24h else None,
+        "temp_avg_c_24h": round(sum(temp_24h) / len(temp_24h), 1) if temp_24h else None,
+        "temp_max_c_24h": round(max(temp_24h), 1) if temp_24h else None,
+        "temp_min_c_24h": round(min(temp_24h), 1) if temp_24h else None,
+        "mem_avg_pct_24h": round(sum(mem_24h) / len(mem_24h), 1) if mem_24h else None,
         "workload_override_pct_24h": round((wl_samples / total_samples_24h) * 100.0, 1) if total_samples_24h else 0.0,
         "band": {"low_pct": low_pct, "high_pct": high_pct},
         "efficiency": {
@@ -588,6 +632,9 @@ def compute_metrics(
                 "cpu": r["cpu"],
                 "ac": r["ac"],
                 "plug": r["plug"],
+                "w": r["pkg_power_w"],
+                "temp": r["temp_c"],
+                "mem": r["mem_used_pct"],
             }
             for r in chart_rows
         ],

@@ -28,6 +28,9 @@ class BatteryTelemetry:
     discharge_rate_mw: Optional[int]
     health_pct: Optional[float]
     source: str
+    pkg_power_w: Optional[float] = None
+    temp_c: Optional[float] = None
+    mem_used_pct: Optional[float] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -39,6 +42,10 @@ $bs = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus | Select-Obje
 $bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
 $sd = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -First 1
 $wb = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
+$pkg = Get-CimInstance -ClassName Win32_PerfFormattedData_PowerMeterCounter_EnergyMeter | Where-Object { $_.Name -like '*_PKG' } | Select-Object -First 1
+$tz = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | Where-Object { $_.Name -like '*TSZ0*' } | Select-Object -First 1
+if (-not $tz) { $tz = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | Sort-Object -Property HighPrecisionTemperature -Descending | Select-Object -First 1 }
+$os = Get-CimInstance -ClassName Win32_OperatingSystem | Select-Object -First 1
 [PSCustomObject]@{
   RemainingCapacity = if ($bs) { $bs.RemainingCapacity } else { $null }
   FullChargedCapacity = if ($bf) { $bf.FullChargedCapacity } else { $null }
@@ -51,6 +58,9 @@ $wb = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
   DischargeRate = if ($bs) { $bs.DischargeRate } else { $null }
   OsPct = if ($wb) { $wb.EstimatedChargeRemaining } else { $null }
   Win32Status = if ($wb) { $wb.BatteryStatus } else { $null }
+  PkgPowerMw = if ($pkg) { $pkg.Power } else { $null }
+  TempC = if ($tz -and $tz.HighPrecisionTemperature -gt 2731) { [math]::Round(($tz.HighPrecisionTemperature / 10.0) - 273.15, 1) } else { $null }
+  MemUsedPct = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100.0, 1) } else { $null }
 } | ConvertTo-Json -Compress
 """.strip()
 
@@ -111,6 +121,27 @@ def parse_wmi_payload(payload: dict, now: Optional[float] = None) -> BatteryTele
         # Win32_Battery BatteryStatus: 1 = discharging, 2 = AC online, 6-9 = charging
         power_online = int(payload["Win32Status"]) != 1
 
+    pkg_mw = _clean_rate(payload.get("PkgPowerMw"))
+    pkg_power_w = round(pkg_mw / 1000.0, 1) if (pkg_mw is not None and pkg_mw >= 0) else None
+
+    temp_c: Optional[float] = None
+    if payload.get("TempC") is not None:
+        try:
+            tc = float(payload["TempC"])
+            if 0.0 < tc < 130.0:
+                temp_c = round(tc, 1)
+        except (TypeError, ValueError):
+            pass
+
+    mem_used_pct: Optional[float] = None
+    if payload.get("MemUsedPct") is not None:
+        try:
+            mp = float(payload["MemUsedPct"])
+            if 0.0 <= mp <= 100.0:
+                mem_used_pct = round(mp, 1)
+        except (TypeError, ValueError):
+            pass
+
     return BatteryTelemetry(
         timestamp=ts,
         remaining_mwh=rem,
@@ -127,6 +158,9 @@ def parse_wmi_payload(payload: dict, now: Optional[float] = None) -> BatteryTele
         discharge_rate_mw=_clean_rate(payload.get("DischargeRate")),
         health_pct=health_pct,
         source=source,
+        pkg_power_w=pkg_power_w,
+        temp_c=temp_c,
+        mem_used_pct=mem_used_pct,
     )
 
 
@@ -158,6 +192,10 @@ $bf = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity 
 $sd = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -First 1
 $wb = Get-CimInstance -ClassName Win32_Battery | Select-Object -First 1
 $cpu = (Get-CimInstance -ClassName Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+$pkg = Get-CimInstance -ClassName Win32_PerfFormattedData_PowerMeterCounter_EnergyMeter | Where-Object { $_.Name -like '*_PKG' } | Select-Object -First 1
+$tz = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | Where-Object { $_.Name -like '*TSZ0*' } | Select-Object -First 1
+if (-not $tz) { $tz = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation | Sort-Object -Property HighPrecisionTemperature -Descending | Select-Object -First 1 }
+$os = Get-CimInstance -ClassName Win32_OperatingSystem | Select-Object -First 1
 [PSCustomObject]@{
   Host = $env:COMPUTERNAME
   CpuPct = if ($cpu -ne $null) { [math]::Round([double]$cpu, 1) } else { $null }
@@ -172,6 +210,9 @@ $cpu = (Get-CimInstance -ClassName Win32_Processor | Measure-Object -Property Lo
   DischargeRate = if ($bs) { $bs.DischargeRate } else { $null }
   OsPct = if ($wb) { $wb.EstimatedChargeRemaining } else { $null }
   Win32Status = if ($wb) { $wb.BatteryStatus } else { $null }
+  PkgPowerMw = if ($pkg) { $pkg.Power } else { $null }
+  TempC = if ($tz -and $tz.HighPrecisionTemperature -gt 2731) { [math]::Round(($tz.HighPrecisionTemperature / 10.0) - 273.15, 1) } else { $null }
+  MemUsedPct = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100.0, 1) } else { $null }
 } | ConvertTo-Json -Compress
 """.strip()
 

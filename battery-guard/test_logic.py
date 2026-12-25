@@ -186,6 +186,9 @@ class BatteryGuardTests(unittest.TestCase):
                 "ChargeRate": 0,
                 "DischargeRate": -2147483648,
                 "OsPct": 52,
+                "PkgPowerMw": 14500,
+                "TempC": 62.4,
+                "MemUsedPct": 48.2,
             },
             now=1234.0,
         )
@@ -193,6 +196,9 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertEqual(t.effective_pct, 50.0)
         self.assertEqual(t.source, "wmi_mwh")
         self.assertIsNone(t.discharge_rate_mw)
+        self.assertEqual(t.pkg_power_w, 14.5)
+        self.assertEqual(t.temp_c, 62.4)
+        self.assertEqual(t.mem_used_pct, 48.2)
 
     def test_host_paths_and_ps_encoding(self) -> None:
         self.assertEqual(host_history_path(None).name, "history.csv")

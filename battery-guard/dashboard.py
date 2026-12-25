@@ -51,7 +51,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .tab.active .dot.green { background: #7ee787; }
   .subhead { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
   .active-title { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; }
   .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
   .kpi { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
@@ -141,9 +141,14 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="soft" id="k-volt">--</div>
     </div>
     <div class="card">
-      <div class="soft" id="k-fourth-label">24h Activity <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>24h Activity:</b> Equivalent Full Cycles discharged in the last 24h and the min–max pack voltage range across tracked history.</span></span></div>
-      <div class="kpi" id="k-eff">--</div>
-      <div class="soft" id="k-proj">--</div>
+      <div class="soft" id="k-fourth-label">Package Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Package Power (W):</b> Live CPU/SoC power draw from Windows RAPL EnergyMeter, plus 24h average, peak watts, and estimated Wh consumed over the last 24 hours.</span></span></div>
+      <div class="kpi" id="k-pwr">--</div>
+      <div class="soft" id="k-pwr-sub">--</div>
+    </div>
+    <div class="card">
+      <div class="soft">Temp &amp; System <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Thermal Zone Temp (°C):</b> Live CPU/chassis thermal sensor (TSZ0) via Windows WMI, plus 24h avg/max temperature, CPU %, and RAM %.</span></span></div>
+      <div class="kpi" id="k-temp">--</div>
+      <div class="soft" id="k-temp-sub">--</div>
     </div>
   </div>
 
@@ -157,6 +162,17 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </div>
     <svg id="chart" viewBox="0 0 1000 230" preserveAspectRatio="none"></svg>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <h2 style="margin:0">Power (W) &amp; Temperature (&deg;C) History</h2>
+      <div class="legend">
+        <span><i class="swatch" style="background:#bc8cff"></i>Package Power (W)</span>
+        <span><i class="swatch" style="background:#f85149"></i>Temp (&deg;C)</span>
+      </div>
+    </div>
+    <svg id="chart-sys" viewBox="0 0 1000 210" preserveAspectRatio="none"></svg>
   </div>
 
   <div class="two">
@@ -325,6 +341,50 @@ function renderChart(pts, band, monitorOnly) {
   svg.innerHTML = out;
 }
 
+function renderSysChart(pts) {
+  const svg = document.getElementById('chart-sys');
+  const valid = (pts || []).filter(p => p.w != null || p.temp != null);
+  if (valid.length < 2) {
+    svg.innerHTML = '<text x="20" y="105" fill="#8b949e">Collecting power &amp; temperature samples (1 sample/min)...</text>';
+    return;
+  }
+  const W = 1000, H = 210, padL = 46, padR = 54, padT = 14, padB = 24;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const t0 = valid[0].ts, t1 = Math.max(t0 + 60, valid[valid.length - 1].ts);
+  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
+
+  const ws = valid.map(p => p.w).filter(v => v != null);
+  const wMax = ws.length ? Math.max(10, Math.ceil((Math.max(...ws) + 2) / 5) * 5) : 30;
+  const yw = w => padT + (1 - Math.max(0, Math.min(wMax, w)) / wMax) * ch;
+
+  const ts = valid.map(p => p.temp).filter(v => v != null);
+  const tMin = ts.length ? Math.max(0, Math.floor((Math.min(...ts) - 5) / 10) * 10) : 20;
+  const tMax = ts.length ? Math.min(110, Math.ceil((Math.max(...ts) + 5) / 10) * 10) : 90;
+  const yt = c => padT + (1 - (c - tMin) / Math.max(10, tMax - tMin)) * ch;
+
+  let out = '';
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const yg = padT + (1 - frac) * ch;
+    out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
+    out += `<text x="6" y="${yg+4}" fill="#bc8cff" font-size="10">${(wMax * frac).toFixed(0)}W</text>`;
+  }
+  if (ts.length >= 2) {
+    out += `<text x="${W-padR+5}" y="${padT+8}" fill="#f85149" font-size="10">${tMax}°C</text>`;
+    out += `<text x="${W-padR+5}" y="${padT+ch}" fill="#f85149" font-size="10">${tMin}°C</text>`;
+    const tPath = valid.filter(p => p.temp != null).map(p => `${x(p.ts).toFixed(1)},${yt(p.temp).toFixed(1)}`).join(' ');
+    out += `<polyline fill="none" stroke="#f85149" stroke-width="1.8" stroke-opacity="0.9" points="${tPath}" />`;
+  }
+  if (ws.length >= 2) {
+    const wPath = valid.filter(p => p.w != null).map(p => `${x(p.ts).toFixed(1)},${yw(p.w).toFixed(1)}`).join(' ');
+    out += `<polyline fill="none" stroke="#bc8cff" stroke-width="2.0" points="${wPath}" />`;
+  }
+  const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  out += `<text x="${padL}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t0)}</text>`;
+  out += `<text x="${W-padR-45}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t1)}</text>`;
+  svg.innerHTML = out;
+}
+
 async function refresh() {
   const r = await fetch(`/api/dashboard?host=${encodeURIComponent(selectedHost)}`);
   const d = await r.json();
@@ -357,6 +417,7 @@ async function refresh() {
       `<span class="stat-chip"><b>${m.ac_pct_24h ?? '--'}%</b> AC (24h)${tipHtml('<b>AC Online (24h):</b> Percentage of samples in the last 24 hours where this laptop was running on wall power.')}</span>`,
       `<span class="stat-chip"><b>${m.efc_24h ?? 0}</b> EFC (24h)${tipHtml('<b>EFC (24h):</b> Equivalent Full Cycles discharged in the last 24 hours. Near 0.0 when plugged in 24/7.')}</span>`,
       `<span class="stat-chip"><b>${m.voltage_float_avg_mv ? (m.voltage_float_avg_mv / 1000).toFixed(2) + 'V' : '--'}</b> float avg${tipHtml('<b>Float Voltage:</b> Average pack voltage while plugged in and not charging (95–100%). Lower float voltage means HP Adaptive Battery Optimizer is reducing cell stress.')}</span>`,
+      `<span class="stat-chip"><b>${m.energy_wh_24h != null ? m.energy_wh_24h + ' Wh' : '--'}</b> pkg (24h)${tipHtml('<b>24h Package Energy:</b> Integrated CPU/SoC energy draw over the last 24 hours from RAPL.')}</span>`,
       `<span class="stat-chip"><b>${m.samples_total}</b> samples (${m.span_days}d)</span>`
     ].join('');
   } else {
@@ -380,22 +441,23 @@ async function refresh() {
 
   if (monitorOnly) {
     const rateW = t.charging && t.charge_rate_mw ? `+${(t.charge_rate_mw/1000).toFixed(1)} W`
-      : (t.discharging && t.discharge_rate_mw ? `-${(t.discharge_rate_mw/1000).toFixed(1)} W` : (t.power_online ? '0.0 W' : '--'));
+      : (t.discharging && t.discharge_rate_mw ? `-${(t.discharge_rate_mw/1000).toFixed(1)} W` : (t.power_online ? '0.0 W batt' : '--'));
     document.getElementById('k-plug').textContent = `${t.voltage_mv ? (t.voltage_mv / 1000).toFixed(2) + ' V' : '--'}`;
-    document.getElementById('k-volt').textContent = `${rateW} · float avg ${m.voltage_float_avg_mv ? (m.voltage_float_avg_mv / 1000).toFixed(2) + ' V' : '--'} · CPU ${hb.cpu_pct ?? '?'}%`;
-
-    document.getElementById('k-eff').textContent = `${m.efc_24h ?? 0} EFC`;
-    document.getElementById('k-proj').textContent = `Voltage: ${m.voltage_min_mv ? (m.voltage_min_mv / 1000).toFixed(2) : '--'}–${m.voltage_max_mv ? (m.voltage_max_mv / 1000).toFixed(2) : '--'} V (avg ${m.voltage_avg_mv ? (m.voltage_avg_mv / 1000).toFixed(2) : '--'} V)`;
+    document.getElementById('k-volt').textContent = `${rateW} · float ${m.voltage_float_avg_mv ? (m.voltage_float_avg_mv / 1000).toFixed(2) + ' V' : '--'} · ${m.voltage_min_mv ? (m.voltage_min_mv/1000).toFixed(2) : '--'}–${m.voltage_max_mv ? (m.voltage_max_mv/1000).toFixed(2) : '--'} V`;
   } else {
     const plugOn = hb.plug_is_on;
     document.getElementById('k-plug').innerHTML = `${hb.plug_name || 'WP6'} <span class="pill ${plugOn ? 'on' : 'off'}">${plugOn ? 'ON' : 'OFF'}</span>`;
-    document.getElementById('k-volt').textContent = `${t.voltage_mv ?? '?'} mV · avg ${m.voltage_avg_mv ?? '?'} mV · CPU ${hb.cpu_pct ?? '?'}%`;
-    const eff = m.efficiency || {};
-    document.getElementById('k-eff').textContent = `~${eff.wear_savings_pct ?? 0}% less wear`;
-    document.getElementById('k-proj').textContent = `+100 EFC: ${eff.proj_health_plus_100_efc_band}% vs ${eff.proj_health_plus_100_efc_full}% (0–100%)`;
+    document.getElementById('k-volt').textContent = `${t.voltage_mv ?? '?'} mV · avg ${m.voltage_avg_mv ?? '?'} mV`;
   }
 
+  document.getElementById('k-pwr').textContent = t.pkg_power_w != null ? `${t.pkg_power_w.toFixed(1)} W` : '--';
+  document.getElementById('k-pwr-sub').textContent = `24h avg ${m.power_avg_w_24h ?? '--'} W · max ${m.power_max_w_24h ?? '--'} W · ${m.energy_wh_24h ?? '--'} Wh`;
+
+  document.getElementById('k-temp').textContent = t.temp_c != null ? `${t.temp_c.toFixed(1)} °C` : '--';
+  document.getElementById('k-temp-sub').textContent = `24h avg ${m.temp_avg_c_24h ?? '--'}° · max ${m.temp_max_c_24h ?? '--'}° · CPU ${hb.cpu_pct ?? '?'}% · RAM ${t.mem_used_pct ?? '--'}%`;
+
   renderChart(m.chart, m.band, monitorOnly);
+  renderSysChart(m.chart);
 
   if (!monitorOnly && !bandLoaded) {
     document.getElementById('in-low').value = m.band.low_pct;

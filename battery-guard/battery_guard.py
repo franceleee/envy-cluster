@@ -363,6 +363,9 @@ def _remote_monitor_loop(remote_cfg: dict[str, Any], stop_event: threading.Event
                         "mode": "monitor",
                         "action": "HOLD",
                         "reason": "remote_monitor_only",
+                        "pkg_power_w": telem.pkg_power_w if telem.pkg_power_w is not None else "",
+                        "temp_c": telem.temp_c if telem.temp_c is not None else "",
+                        "mem_used_pct": telem.mem_used_pct if telem.mem_used_pct is not None else "",
                     },
                     host_id=host_id,
                 )
@@ -605,12 +608,16 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
         ac_str = str(telemetry.power_online) if telemetry else "N/A"
 
         if monitor_only:
+            pwr_str = f"{telemetry.pkg_power_w:.1f}W" if (telemetry and telemetry.pkg_power_w is not None) else "N/A"
+            tmp_str = f"{telemetry.temp_c:.1f}C" if (telemetry and telemetry.temp_c is not None) else "N/A"
             log.info(
-                "[MONITOR] batt=%s (%s, %s, ac=%s) cpu=%.1f%%",
+                "[MONITOR] batt=%s (%s, %s, ac=%s) pwr=%s temp=%s cpu=%.1f%%",
                 pct_str,
                 mwh_str,
                 volt_str,
                 ac_str,
+                pwr_str,
+                tmp_str,
                 cpu_avg,
             )
         else:
@@ -655,6 +662,9 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
                         "mode": active_mode,
                         "action": decision.action,
                         "reason": decision.reason,
+                        "pkg_power_w": telemetry.pkg_power_w if telemetry.pkg_power_w is not None else "",
+                        "temp_c": telemetry.temp_c if telemetry.temp_c is not None else "",
+                        "mem_used_pct": telemetry.mem_used_pct if telemetry.mem_used_pct is not None else "",
                     }
                 )
                 last_history_ts = now
@@ -743,7 +753,10 @@ def show_status(cfg_path: Path) -> int:
     if telem.remaining_mwh and telem.full_charge_mwh:
         print(f"Capacity:   {telem.remaining_mwh} / {telem.full_charge_mwh} mWh (health: {telem.health_pct}%)")
     print(f"Voltage:    {telem.voltage_mv} mV | AC Online: {telem.power_online} | Charging: {telem.charging}")
-    print(f"CPU Load:   {cpu:.1f}%")
+    pwr_s = f"{telem.pkg_power_w:.1f} W" if telem.pkg_power_w is not None else "--"
+    tmp_s = f"{telem.temp_c:.1f} C" if telem.temp_c is not None else "--"
+    mem_s = f"{telem.mem_used_pct:.1f}%" if telem.mem_used_pct is not None else "--"
+    print(f"System:     CPU {cpu:.1f}% | Pkg Power {pwr_s} | Temp {tmp_s} | RAM {mem_s}")
     print(f"Override:   {override if override else 'auto'}")
 
     if cfg_path.exists():
