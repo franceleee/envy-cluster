@@ -11,6 +11,8 @@
 param([switch]$Uninstall, [switch]$Release, [switch]$Setup, [string]$Invite, [string]$Root, [string]$OnThisPc, [string]$Node)
 
 $ErrorActionPreference = "Stop"
+# Some shells, such as Git Bash, do not say who you are. Without a name the keys would be open to an account that does not exist.
+if (-not $env:USERNAME) { $env:USERNAME = [Environment]::UserName }
 $task = "Envy Pool"
 $desk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Envy Pool.lnk"
 
