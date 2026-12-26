@@ -44,3 +44,15 @@ select { font: inherit; color: var(--ink); background: var(--surface); border: 1
 dt { font-size: 13px; color: var(--soft); } dd { margin: 0; font-size: 18px; font-weight: 600; } dd.small { font-size: 13px; font-weight: 400; }
 .share { display: flex; gap: 2px; height: 14px; } .share i { flex-basis: 0; min-width: 2px; background: var(--c); border-radius: 3px; }
 td .small { display: block; } td .small.error { color: var(--bad); } details > .filters, details > table, details > p { margin-top: 8px; }
+:root { --lane: light-dark(#6a4ce2, #9887ef); --missed: light-dark(#f2a600, #d28e05); }
+.lanes { display: flex; gap: 2px; height: 28px; } .lanes i { flex-basis: 0; min-width: 3px; border-radius: 4px; }
+.l-pool { background: var(--lane); } .l-own { background: var(--other); } .l-missed { background: var(--missed); }
+.l-kept, .l-nothing, .l-away { background: var(--empty); } .l-kept { border: 1px solid var(--other); }
+.l-away { background: repeating-linear-gradient(45deg, var(--empty) 0 4px, transparent 4px 8px); border: 1px solid var(--line); }
+.kinds { width: auto; } .kinds td { padding: 5px 0; } .kinds td.num { width: 44px; padding-right: 14px; font-weight: 600; } .kinds tr:first-child td { border-top: 0; }
+.held { padding-left: 18px; margin-top: 8px; } .held li { display: list-item; padding: 3px 0; font-size: 14px; }
+.heat { display: flex; justify-content: space-between; gap: 8px; } .heat b { font-weight: 600; } .heat span:first-child { flex: 1; }
+.wide { overflow-x: auto; margin-top: 8px; } th.num + th:not(.num), td.num + td:not(.num) { padding-left: 24px; } .why { overflow-wrap: anywhere; color: var(--soft); }
+.wide th.num, .wide td.num { padding-left: 16px; }
+.lines { position: relative; } .lines svg { position: absolute; inset: 0; width: 100%; height: 100%; } .lines polyline { fill: none; stroke: var(--c); stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; } .lines polyline.gpu { stroke: var(--other); }
+.lines .col:hover { background: color-mix(in srgb, var(--track) 45%, transparent); }

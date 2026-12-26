@@ -54,7 +54,7 @@ defmodule Pool.Host do
         %{j | paused: paused}
       end
 
-    Pool.Usage.sample(r, length(jobs))
+    Pool.Usage.sample(r, length(jobs), may.cores)
     report = Map.merge(r, %{tools: s.tools, may: may, lead: s.lead, who: who(), jobs: Map.new(jobs, &{&1.key, &1.paused})})
     for n <- [node() | Node.list()], do: GenServer.cast({Pool.Queue, n}, {:report, Pool.Config.me(), report})
     {:noreply, %{s | policy: policy, jobs: jobs}}
@@ -73,10 +73,11 @@ defmodule Pool.Host do
   @doc ~S'"cpu=12 idle=30" to %{cpu: 12, idle: 30}'
   def parse(line) do
     for pair <- String.split(line), [k, v] = String.split(pair, "=", parts: 2), into: %{} do
-      {String.to_existing_atom(k), String.to_integer(v)}
+      # The name of a program, all others are numbers.
+      if k == "top", do: {:top, URI.decode(v)}, else: {String.to_existing_atom(k), String.to_integer(v)}
     end
   end
 
   # The names pool-helper uses. Mentioned here so that they exist as atoms.
-  def keys, do: ~w(cpu user_cpu gpu user_gpu ram_free ram_total idle full ac battery cores own_ram)a
+  def keys, do: ~w(cpu user_cpu gpu user_gpu ram_free ram_total idle full ac battery cores own_ram cpu_temp gpu_temp top_cpu)a
 end

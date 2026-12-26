@@ -260,11 +260,13 @@ static class PoolHelper
         var own0 = new Dictionary<int, ulong>();
         PerformanceCounterCategory gpu = null;
         var gpu0 = new Dictionary<string, CounterSample>();
+        var others0 = new Dictionary<int, ulong>();
         try { if (PerformanceCounterCategory.Exists("GPU Engine")) gpu = new PerformanceCounterCategory("GPU Engine"); } catch { }
         while (true)
         {
             Thread.Sleep(2000);
-            HashSet<int> pool = PoolProcesses();
+            Dictionary<int, string> names;
+            HashSet<int> pool = PoolProcesses(out names);
             ulong idle1, all1;
             SystemTimes(out idle1, out all1);
             var own1 = new Dictionary<int, ulong>();
@@ -290,6 +292,11 @@ static class PoolHelper
             double cpu = 100.0 * (span - (idle1 - idle0)) / span, mine = Math.Min(cpu, 100.0 * own / span);
             idle0 = idle1; all0 = all1; own0 = own1;
 
+            string top;
+            double topCpu = 100.0 * Busiest(names, pool, inJobs, ref others0, out top) / span;
+            int cpuTemp, gpuTemp;
+            Temperatures(out cpuTemp, out gpuTemp);
+
             double gpuAll = 0, gpuOwn = 0;
             if (gpu != null) try { Gpu(gpu, gpu0, pool, out gpuAll, out gpuOwn); } catch { }
 
@@ -304,11 +311,65 @@ static class PoolHelper
             int state;
             bool full = SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4;
             Say(string.Format(CultureInfo.InvariantCulture,
-                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10} own_ram={11}",
+                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10} own_ram={11} cpu_temp={12} gpu_temp={13} top_cpu={14:0} top={15}",
                 cpu, cpu - mine, gpuAll, Math.Max(0, gpuAll - gpuOwn), mem.AvailPhys >> 20, mem.TotalPhys >> 20,
                 unchecked((uint)Environment.TickCount - last.Time) / 1000, full ? 1 : 0, power.Ac == 0 ? 0 : 1,
-                power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount, Memory(pool)));
+                power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount, Memory(pool),
+                cpuTemp, gpuTemp, Math.Min(100, topCpu), Uri.EscapeDataString(top)));
         }
+    }
+
+    // The program outside the pool that used the processor most, all its processes together: which one keeps a PC from helping.
+    static ulong Busiest(Dictionary<int, string> names, HashSet<int> pool, HashSet<int> inJobs, ref Dictionary<int, ulong> before, out string top)
+    {
+        var now = new Dictionary<int, ulong>();
+        var sums = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in names)
+        {
+            if (p.Key <= 4 || pool.Contains(p.Key) || inJobs.Contains(p.Key)) continue;
+            ulong t = ProcessTime(p.Key), old, sum;
+            now[p.Key] = t;
+            // One that is new began in these 2 seconds, except the first time.
+            if (!before.TryGetValue(p.Key, out old) && before.Count == 0) continue;
+            if (t <= old) continue;
+            sums.TryGetValue(p.Value, out sum);
+            sums[p.Value] = sum + t - old;
+        }
+        before = now;
+        top = "";
+        ulong most = 0;
+        foreach (var s in sums) if (s.Value > most) { most = s.Value; top = s.Key; }
+        return most;
+    }
+
+    // In degrees Celsius, 0 if not known. MSI Afterburner reads them and shares them with other programs: Windows itself
+    // does not tell the temperature of a processor without admin rights. The layout is in MAHMSharedMemory.h of its SDK.
+    static void Temperatures(out int cpu, out int gpu)
+    {
+        cpu = gpu = 0;
+        IntPtr map = OpenFileMapping(4, false, "MAHMSharedMemory");
+        if (map == IntPtr.Zero) return;
+        IntPtr p = MapViewOfFile(map, 4, 0, 0, UIntPtr.Zero);
+        try
+        {
+            if (p == IntPtr.Zero || Marshal.ReadInt32(p, 0) != 0x4D41484D) return;
+            int head = Marshal.ReadInt32(p, 8), count = Marshal.ReadInt32(p, 12), size = Marshal.ReadInt32(p, 16);
+            // Left by one that stopped measuring.
+            double age = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds - (uint)Marshal.ReadInt32(p, 20);
+            if (Math.Abs(age) > 15 || size < 1304 || count < 0 || count > 1000) return;
+            for (int i = 0; i < count; i++)
+            {
+                IntPtr e = IntPtr.Add(p, head + i * size);
+                string name = Marshal.PtrToStringAnsi(e);
+                bool isCpu = name == "CPU temperature", isGpu = name == "GPU temperature" || name == "GPU1 temperature";
+                if (!isCpu && !isGpu) continue;
+                float v = BitConverter.ToSingle(BitConverter.GetBytes(Marshal.ReadInt32(e, 1300)), 0);
+                if (!(v > 0 && v < 150)) continue;
+                if (isCpu) cpu = (int)Math.Round(v); else if (gpu == 0) gpu = (int)Math.Round(v);
+            }
+        }
+        catch { }
+        finally { if (p != IntPtr.Zero) UnmapViewOfFile(p); CloseHandle(map); }
     }
 
     // Windows' virus scanner and search index. They get busy because of the files that jobs make, and nobody waits for them.
@@ -342,8 +403,9 @@ static class PoolHelper
         return sum >> 20;
     }
 
-    static HashSet<int> PoolProcesses()
+    static HashSet<int> PoolProcesses(out Dictionary<int, string> names)
     {
+        names = new Dictionary<int, string>();
         var parents = new Dictionary<int, int>();
         var found = new HashSet<int>();
         IntPtr snap = CreateToolhelp32Snapshot(2, 0);
@@ -352,6 +414,7 @@ static class PoolHelper
         for (bool more = Process32First(snap, ref e); more; more = Process32Next(snap, ref e))
         {
             parents[e.Id] = e.Parent;
+            names[e.Id] = e.Name;
             if (string.Equals(e.Name, "pool-helper.exe", StringComparison.OrdinalIgnoreCase) || Aside.Contains(e.Name)) found.Add(e.Id);
         }
         CloseHandle(snap);
@@ -483,6 +546,9 @@ static class PoolHelper
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32")] static extern IntPtr OpenProcess(int access, bool inherit, int id);
     [DllImport("kernel32")] static extern bool GetProcessTimes(IntPtr p, out long made, out long ended, out long kernel, out long user);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr OpenFileMapping(uint access, bool inherit, string name);
+    [DllImport("kernel32")] static extern IntPtr MapViewOfFile(IntPtr map, uint access, uint high, uint low, UIntPtr size);
+    [DllImport("kernel32")] static extern bool UnmapViewOfFile(IntPtr p);
     [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
     [DllImport("kernel32")] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
     [DllImport("kernel32")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);

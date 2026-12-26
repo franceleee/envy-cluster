@@ -14,6 +14,8 @@ function Clear-Own {
 Clear-Own
 New-Item -ItemType Directory $own -Force | Out-Null
 foreach ($d in Get-ChildItem $Files.Replace("/", "\") -Directory) { if ($d.Name -ne "saves") { New-Item -ItemType Junction "$own\$($d.Name)" -Target $d.FullName | Out-Null } }
+# And the loose files, such as genera.json: without that one no game opens.
+Get-ChildItem $Files.Replace("/", "\") -File | Copy-Item -Destination $own
 # The demo wants a file for its picture, the others a folder.
 $to = if ($Check -eq "verify_demo") { "$Out\demo.png" } else { $Out }
 $said = & $Godot --path "$own\godot_demo" --script "res://tests/$Check.gd" -- $to 2>&1 | ForEach-Object { "$_" }

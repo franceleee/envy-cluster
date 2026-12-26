@@ -6,8 +6,14 @@ defmodule Pool.Plan do
   `cache` is what is compiled there now and in use: `%{"phloem" => copy}`. Another copy has to wait until nobody uses it.
   `own` is what the PC wants to compile for work that was handed in on it. That goes first there.
   Tasks are taken in order. Each goes to the PC that should finish it first, by how long such tasks took there before.
-  When that makes little difference, a laptop goes before a desktop (`thirst`): it needs less electricity.
+  A laptop needs far less electricity than a desktop (`thirst`). So it goes first when it is only a little slower, for graphics too.
+  If it would really hold things up, the faster PC gets the task.
   """
+
+  # The weighing: a laptop may take this much longer than the fastest PC and still go first.
+  @worth_it 1.25
+  # A piece nobody knows yet.
+  @unknown 600
 
   def assign(tasks, nodes, seconds) do
     {picks, _} =
@@ -33,23 +39,41 @@ defmodule Pool.Plan do
   defp best(nodes, expected) do
     timed = Enum.map(nodes, &{expected.(&1), &1})
     {first, _} = Enum.min_by(timed, &elem(&1, 0))
-    timed |> Enum.filter(fn {s, _} -> s <= first * 1.15 end) |> Enum.min_by(fn {s, n} -> {n.thirst, s, n.name} end) |> elem(1)
+    timed |> Enum.filter(fn {s, _} -> s <= first * @worth_it end) |> Enum.min_by(fn {s, n} -> {n.thirst, s, n.name} end) |> elem(1)
   end
 
   @doc """
   The order in which waiting tasks get their turn. Work handed in on different PCs shares the pool evenly:
-  who has the least running goes first. Work from one PC goes in the order it was handed in.
+  who has the least running goes first.
+
+  Of the work from one PC, the job with the least left goes first, so that a short one does not wait for hours of another.
+  `waited` says how many seconds each job is there already: that brings a long one forward, so its turn always comes.
+  Of one job the longest pieces go first (`usual`). A long one that starts last would keep everybody waiting at the end.
   """
-  def fair(queued, running) do
+  def fair(queued, running, waited \\ %{}) do
     counts = Enum.frequencies_by(running, & &1.home)
 
     queued
     |> Enum.group_by(& &1.home)
     |> Enum.flat_map(fn {home, tasks} ->
-      tasks |> Enum.sort_by(& &1.id) |> Enum.with_index(fn t, i -> {i + Map.get(counts, home, 0), t.id, t} end)
+      tasks |> in_turn(waited) |> Enum.with_index(fn t, i -> {i + Map.get(counts, home, 0), t.id, t} end)
     end)
     |> Enum.sort_by(fn {turn, id, _} -> {turn, id} end)
     |> Enum.map(&elem(&1, 2))
+  end
+
+  defp in_turn(tasks, waited) do
+    tasks
+    |> Enum.group_by(&elem(&1.id, 0))
+    |> Enum.map(fn {job, list} ->
+      known = for t <- list, s = t[:usual], do: s
+      typical = if known == [], do: @unknown, else: Enum.sum(known) / length(known)
+      long = &(&1[:usual] || typical)
+      left = list |> Enum.map(long) |> Enum.sum()
+      {left - 4 * Map.get(waited, job, 0), job, Enum.sort_by(list, &{-long.(&1), &1.id})}
+    end)
+    |> Enum.sort_by(fn {left, job, _} -> {left, job} end)
+    |> Enum.flat_map(&elem(&1, 2))
   end
 
   def fits?(%{needs: needs} = task, n) do
@@ -74,8 +98,11 @@ defmodule Pool.Plan do
 
   # The fuller a PC is, the slower it gets.
   defp expected(task, n, seconds) do
-    known = for {{type, _}, s} <- seconds, type == task.type, do: s
+    # Against how long the same pieces usually take, if that is known. Otherwise a PC that got the long ones would seem slow.
+    speeds = for {{:speed, type, pc}, s} <- seconds, type == task.type, into: %{}, do: {pc, s}
+    speeds = if speeds == %{}, do: for({{type, pc}, s} <- seconds, type == task.type, into: %{}, do: {pc, s}), else: speeds
+    known = Map.values(speeds)
     typical = if known == [], do: 1.0, else: Enum.sum(known) / length(known)
-    Map.get(seconds, {task.type, n.name}, typical) * (2 - n.cores / max(n.total, 1))
+    Map.get(speeds, n.name, typical) * (2 - n.cores / max(n.total, 1))
   end
 end

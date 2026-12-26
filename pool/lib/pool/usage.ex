@@ -13,7 +13,7 @@ defmodule Pool.Usage do
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc "What pool-helper measured, every 2 seconds."
-  def sample(report, jobs), do: GenServer.cast(__MODULE__, {:sample, report, jobs})
+  def sample(report, jobs, may \\ nil), do: GenServer.cast(__MODULE__, {:sample, report, jobs, may})
 
   @doc "A job ended: `about` says what it was."
   def job(about, cores, seconds, result, why), do: GenServer.cast(__MODULE__, {:job, about, cores, seconds, result, why})
@@ -30,10 +30,11 @@ defmodule Pool.Usage do
   defp age(f), do: now() - File.stat!(path(f), time: :posix).mtime
 
   @impl true
-  def handle_cast({:sample, r, jobs}, list) do
+  def handle_cast({:sample, r, jobs, may}, list) do
     ram = 100 * (r.ram_total - r.ram_free) / max(r.ram_total, 1)
     own = min(100 * Map.get(r, :own_ram, 0) / max(r.ram_total, 1), ram)
-    {:noreply, [[r.cpu - r.user_cpu, r.user_cpu, r.gpu - r.user_gpu, r.user_gpu, own, ram - own, jobs, r.cores] | list]}
+    values = [r.cpu - r.user_cpu, r.user_cpu, r.gpu - r.user_gpu, r.user_gpu, own, ram - own, jobs, r.cores]
+    {:noreply, [{values, r |> Map.take([:cpu_temp, :gpu_temp, :top, :top_cpu]) |> Map.put(:may, may)} | list]}
   end
 
   def handle_cast({:job, a, cores, seconds, result, why}, list) do
@@ -58,12 +59,37 @@ defmodule Pool.Usage do
 
   @impl true
   def handle_info(:minute, list) do
-    if list != [], do: add(["m", now() | average(list)])
+    if list != [] do
+      {values, more} = Enum.unzip(list)
+      add(["m", now()] ++ average(values) ++ [more(more)])
+    end
+
     fetch()
     {:noreply, []}
   end
 
   def handle_info(_, list), do: {:noreply, list}
+
+  # What not every PC can tell, and what came in 0.3.0: temperatures, the threads the pool was allowed to use,
+  # and the other program that used the processor most.
+  defp more(list) do
+    heat =
+      for {kind, average, highest} <- [{:cpu_temp, "cpu_temp", "cpu_max"}, {:gpu_temp, "gpu_temp", "gpu_max"}],
+          known = for(%{^kind => t} when t > 0 <- list, do: t),
+          known != [],
+          pair <- [{average, round(Enum.sum(known) / length(known))}, {highest, Enum.max(known)}],
+          into: %{},
+          do: pair
+
+    may = for %{may: n} when is_number(n) <- list, do: n
+    heat = if may != [], do: Map.put(heat, "may", Float.round(Enum.sum(may) / length(may), 1)), else: heat
+    tops = for %{top: name, top_cpu: percent} when name != "" <- list, do: {name, percent}
+
+    case tops |> Enum.group_by(&elem(&1, 0), &elem(&1, 1)) |> Enum.map(fn {name, l} -> {Enum.sum(l) / length(list), name} end) |> Enum.max(fn -> nil end) do
+      {percent, name} when percent >= 5 -> Map.put(heat, "top", [name, round(percent)])
+      _ -> heat
+    end
+  end
 
   defp average(list), do: list |> Enum.zip_with(&Float.round(Enum.sum(&1) / length(&1), 1))
 
@@ -106,7 +132,9 @@ defmodule Pool.Usage do
 
   # ---- reading ----
 
-  @doc "What there is of the days from `first` to `last`: `%{pc => %{minutes: [...], jobs: [...]}}`, in order of time."
+  @doc """
+  What there is of the days from `first` to `last`: `%{pc => %{minutes: [...], more: %{at => ...}, jobs: [...]}}`, in order of time.
+  """
   def read(%Date{} = first, %Date{} = last) do
     {from, to} = {unix(first), unix(Date.add(last, 1))}
     months = for d <- Date.range(first, last), uniq: true, do: Calendar.strftime(d, "%Y-%m")
@@ -118,8 +146,9 @@ defmodule Pool.Usage do
             {kind, at, rest}
           end
 
-        old = Map.get(all, pc, %{minutes: [], jobs: []})
-        minutes = for {"m", at, values} <- lines, do: {at, values}
+        old = Map.get(all, pc, %{minutes: [], more: %{}, jobs: []})
+        minutes = for {"m", at, values} <- lines, do: {at, Enum.filter(values, &is_number/1)}
+        more = for {"m", at, values} <- lines, m = List.last(values), is_map(m), into: %{}, do: {at, m}
 
         jobs =
           for {"j", at, [batch, type, item, home, cores, seconds, result, why | more]} <- lines do
@@ -143,8 +172,27 @@ defmodule Pool.Usage do
             }
           end
 
-        Map.put(all, pc, %{minutes: old.minutes ++ minutes, jobs: old.jobs ++ jobs})
+        Map.put(all, pc, %{minutes: old.minutes ++ minutes, more: Map.merge(old.more, more), jobs: old.jobs ++ jobs})
     end
+  end
+
+  @doc """
+  How long each piece usually takes, from the last 30 days: `%{item => seconds}`. A piece of a command is only compared with
+  the same one under the same name. One that failed counts too: it takes as long the next time.
+  """
+  def usual(type, name) do
+    today = NaiveDateTime.local_now() |> NaiveDateTime.to_date()
+
+    for {_, %{jobs: jobs}} <- read(Date.add(today, -29), today),
+        %{type: ^type, result: result, seconds: s} = j when result != "stopped" and s >= 1 <- jobs,
+        type != "run" or j.batch == name do
+      j
+    end
+    |> Enum.group_by(& &1.item)
+    |> Map.new(fn {item, list} ->
+      last = list |> Enum.sort_by(& &1.at, :desc) |> Enum.take(5) |> Enum.map(& &1.seconds) |> Enum.sort()
+      {item, Enum.at(last, div(length(last), 2))}
+    end)
   end
 
   @doc "The start of a day here, in unix time."

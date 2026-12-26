@@ -26,7 +26,7 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - `.\parallel-shots.ps1 -Name all23 -Cell 480 -Columns 4 -Jobs @(...)` — Split a Godot screenshot batch 50/50 across both laptops simultaneously. `pool shots` does this better.
 
 ## Envy Pool (`pool`)
-Every PC runs the same pool, and none is in charge. Hand in work on any of them, and each piece goes to a PC that has room for it now. It starts by itself at sign-in, without a window. Open **Envy Pool** from the desktop to see who does what, and **Usage** there for what it saved you.
+Every PC runs the same pool, and none is in charge. Hand in work on any of them, and each piece goes to a PC that has room for it now. It starts by itself at sign-in, without a window. Open **Envy Pool** from the desktop to see who does what, and **Usage and temperatures** there for how well they worked as one.
 
 In the folder of any project:
 - `pool run "cargo test"`: any command, on the PC with the most room. Shows its output and ends with its exit code.
@@ -50,12 +50,22 @@ For Phloem:
 | Memory | 1.5 GB, or 2.5 GB with a full screen app |
 | On battery | everything, jobs wait (unless `battery_min` is set for that PC in `cluster.json`, in which case jobs run down to that percentage) |
 
-Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room. When two PCs would finish a piece about as fast, a laptop goes before a desktop, because it needs less electricity.
+Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room.
 
-**What it saved you** is on the Usage page, for a day or the last 30: the work done, how long you waited, about how long that would have taken without the pool, and the same per job. Work that was handed in on one PC at the same time counts as one wait.
-- "Without the pool" is an estimate (`pool/lib/pool/saved.ex`): the same pieces on only the PC they were handed in on, as many side by side as fit in what other programs left free then. What ran elsewhere counts with the time it takes there, from pieces that both PCs did before. With fewer than 5 of those there is no estimate.
-- It is rather too low than too high. A Phloem check that really ran on one PC took 242 seconds, and the estimate for it was 191.
-- Jobs from before version 0.2.1 count from the start of their first piece, because it was not written down when they were handed in.
+**Who gets which piece** (`pool/lib/pool/plan.ex`):
+- Every piece goes to the PC that should finish it first. That follows from how fast each PC did such pieces before, compared with what those same pieces usually take, and from how full it is now.
+- A laptop needs far less electricity, so it goes first when it is at most a quarter slower (`@worth_it`), for graphics too. If it is slower than that, or already busy, the desktop gets the piece.
+- Of one job the pieces that took longest before go first. A long one that starts last keeps everybody waiting at the end.
+- Of the jobs from one PC, the one with the least work left goes first. A long job moves up while it waits, so its turn always comes.
+- A failure that would only come back is not tried again: `final` in a kind of task holds the words that say so.
+
+**The Usage page** answers one question, for a day or the last 30: did the PCs work as one, and what held them back?
+- A lane is one thread of a processor. While there was work, each lane was either at work for the pool, in use by your own programs, kept free for you, free although pieces were waiting, free because nothing was left to hand out, or of a PC that was not in the pool (`pool/lib/pool/lanes.ex`). That is counted per minute and is measured, not estimated.
+- Jobs at the same time count once in "Jobs ran for".
+- Under it: which other programs were in the way, each PC with its temperatures, each job, and which pieces still fail and why.
+- "One PC: about" behind a job is the only estimate (`pool/lib/pool/saved.ex`): the same pieces on only the PC they were handed in on, from pieces that both PCs did before. With fewer than 5 of those there is no estimate.
+
+**Temperatures** of the processor and the graphics card come from MSI Afterburner, which has to run on that PC. They are on the first page now, and on the Usage page over time. From 90 °C (processor) or 85 °C (graphics card) they are marked as hot. The pool only shows them, it does not slow down for them.
 
 **When a PC disappears:** every PC has the list of work, the files and the results. One of them, the lead, hands out the work. If it disappears, or its owner needs all of it for 30 seconds, the most capable PC that is available goes on.
 - Pieces on the other PCs just keep running. What ran on the lost one starts again, divided over the ones that are left.
@@ -85,7 +95,7 @@ So it pays for large batches. A task has to take much longer than starting its p
 - `files`: what to copy from the project. Tasks work on a copy from the moment the batch was handed in, so you can go on editing. Only files a PC does not have yet are sent.
 - `run`: the program and its arguments. `{files}` is that copy, `{out}` the folder whose contents are sent back, `{items}` or `{item}` what to do, `{tool:godot}` a program from `cluster.json`, other names come from `params`.
 - `needs`: `cores` (threads), `ram_mb` and `gpu`. `per_task`: items per task. `timeout_s`: time paused does not count.
-- `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway.
+- `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway. `final`: words in the reason of a failure that mean another try is useless.
 - `prepare`: a command that runs once per PC before the first task, such as compiling, see `phloem-tests.json`. It gets the folder `{cache}`, which stays for the next batch. Batches with other files wait until the ones using it are done. If it fails, the batch fails without trying it again for every task.
 - `env`: variables for the programs. What only one PC needs, such as where its Rust is, goes under `tools` and `env` of that PC in `cluster.json`.
 - `finish` and `result`: the command that puts everything together on the PC where it was handed in, and where the result goes.
@@ -102,7 +112,7 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 - `pool/lib` is one Elixir program, the same on every PC. `queue.ex` is the list of work and who hands it out, `merge.ex` makes one list of two, `host.ex` guards the own PC, `link.ex` connects each pair.
 - The PCs talk through SSH tunnels with the existing keys, one per pair, from whichever side works. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
 - `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. If the pool dies, Windows ends the jobs with it.
-- `usage.ex` keeps the history: per minute how much the pool and everything else used, and every job. Each PC writes about itself in `data\usage` and copies what the others wrote, so every PC has all of it, for 400 days.
+- `usage.ex` keeps the history: per minute how much the pool and everything else used, the temperatures and the busiest other program, and every job. Each PC writes about itself in `data\usage` and copies what the others wrote, so every PC has all of it, for 400 days.
 - Logs are in `logs\pool.log`. In SSH Usage the tunnel is listed as "Envy Pool link" under automatic check-ins. The pool's work itself is not counted there.
 - `.\pool\install.ps1` on `HP-ENVY` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Release` also makes the download for other PCs. `-Uninstall` removes it. All PCs need the same version to work together.
 

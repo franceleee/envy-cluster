@@ -2,7 +2,7 @@ defmodule Pool.DashboardTest do
   use ExUnit.Case, async: true
 
   test "every state can be drawn" do
-    report = %{cpu: 40, gpu: 3, ram_free: 4000, ram_total: 16000, cores: 8}
+    report = %{cpu: 40, gpu: 3, ram_free: 4000, ram_total: 16000, cores: 8, cpu_temp: 91, gpu_temp: 47}
     node = %{name: "main", hostname: "HP-ENVY", cpu: "Ryzen", online: true, on: true, mode: :free, link: nil, report: report}
     node = Map.merge(node, %{jobs: 1, cores_used: 2, cores_may: 7, paused: 0})
 
@@ -44,6 +44,9 @@ defmodule Pool.DashboardTest do
 
     html = %{view: view, open: MapSet.new(["main-1"]), sure: "main-1"} |> draw()
     assert html =~ "HP-ENVY"
+    assert html =~ "91 °C, hot"
+    refute html =~ "Open MSI Afterburner"
+    refute html =~ "°Cfalse"
     assert html =~ "Not in the pool yet"
     assert html =~ "handed out again 1x"
     refute html =~ "<b>x@1</b>"

@@ -23,7 +23,6 @@ defmodule Pool.SavedTest do
     assert %{waited: 65, work: 240, pieces: 12, by: %{"a" => 120, "b" => 120}, result: "done"} = r
     # 6 of 20 s and 6 of 10 s, two at a time, and the 5 s before the first.
     assert r.alone == 5 + (120 + 60) / 2
-    assert %{saved: 30.0, known: 1, unknown: 0} = Saved.total([r])
   end
 
   test "one long piece cannot be divided, and the graphics card takes one at a time" do
@@ -38,8 +37,7 @@ defmodule Pool.SavedTest do
     assert [%{alone: nil, waited: 20}] = Saved.runs(jobs, history(), %{}, @pcs)
     assert [%{alone: nil}] = Saved.runs(jobs, history(), @minutes, %{})
     assert [%{alone: nil, result: "stopped"}] = runs([job("a", "1", 100, 120, %{result: "stopped"})])
-    assert %{saved: nil, waited: 20, unknown: 1} = jobs |> runs([]) |> Saved.total()
-    assert %{saved: nil, work: 0} = Saved.total([])
+    assert [%{alone: nil, waited: 20}] = runs(jobs, [])
   end
 
   test "a second try counts as work, but not for the PC alone" do

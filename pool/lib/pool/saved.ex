@@ -1,6 +1,6 @@
 defmodule Pool.Saved do
   @moduledoc """
-  What the pool was worth: how long whoever handed in work waited for it, and about how long it would have taken on that PC alone.
+  Each time there was work: how long whoever handed it in waited for it, and about how long it would have taken on that PC alone.
   Pure functions.
 
   A *run* is work from one PC without a pause in between. A check of Phloem is two batches at the same time, but one wait.
@@ -25,22 +25,6 @@ defmodule Pool.Saved do
     |> Enum.group_by(& &1.home)
     |> Enum.flat_map(fn {home, list} -> for pieces <- waits(list), do: run(home, pieces, took, minutes[home] || [], pcs[home]) end)
     |> Enum.sort_by(& &1.to, :desc)
-  end
-
-  @doc "All runs together. The estimate is only about the ones that have one."
-  def total(runs) do
-    known = Enum.filter(runs, & &1.alone)
-
-    %{
-      work: sum(runs, & &1.work),
-      waited: sum(runs, & &1.waited),
-      by: Enum.reduce(runs, %{}, fn r, all -> Map.merge(all, r.by, fn _, a, b -> a + b end) end),
-      known: length(known),
-      unknown: length(runs) - length(known),
-      known_waited: sum(known, & &1.waited),
-      alone: if(known != [], do: sum(known, & &1.alone)),
-      saved: if(known != [], do: sum(known, &(&1.alone - &1.waited)))
-    }
   end
 
   # Pieces of which the times touch belong to one wait. Older records do not say when the work was handed in.

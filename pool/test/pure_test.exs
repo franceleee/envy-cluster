@@ -107,6 +107,41 @@ defmodule Pool.PureTest do
     assert length(Plan.assign(for(i <- 1..8, do: task(i)), pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 3.0})) == 8
   end
 
+  test "a laptop goes first when it is only a little slower, also for graphics" do
+    pcs = [pc("a", thirst: 1), pc("b")]
+    for gpu <- [false, true] do
+      one = [task(1, needs: [gpu: gpu])]
+      assert [{1, "b"}] = Plan.assign(one, pcs, %{{"t", "a"} => 10.0, {"t", "b"} => 12.0})
+      assert [{1, "a"}] = Plan.assign(one, pcs, %{{"t", "a"} => 10.0, {"t", "b"} => 14.0})
+    end
+  end
+
+  test "when the laptop is already working, the next piece goes to the desktop" do
+    same = %{{"t", "a"} => 10.0, {"t", "b"} => 10.0}
+    assert [{1, "b"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b")], same)
+    assert [{1, "a"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b", cores: 4)], same)
+    assert [{1, "a"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b", cores: 0)], same)
+    graphics = for i <- 1..3, do: task(i, needs: [gpu: true, cores: 1])
+    picks = Plan.assign(graphics, [pc("a", thirst: 1, gpu: 3), pc("b", gpu: 1)], same)
+    assert Enum.frequencies_by(picks, &elem(&1, 1)) == %{"a" => 2, "b" => 1}
+  end
+
+  test "a PC that got the long pieces does not count as slow" do
+    # b took longer because of what it got, but it is faster than usual.
+    seconds = %{{"t", "a"} => 5.0, {"t", "b"} => 50.0, {:speed, "t", "a"} => 1.4, {:speed, "t", "b"} => 0.9}
+    assert [{1, "b"}] = Plan.assign([task(1)], [pc("a"), pc("b")], seconds)
+  end
+
+  test "the longest piece goes first, and a short job before a long one, but not for ever" do
+    usual = fn id, s -> Map.put(task(id), :usual, s) end
+    one = [usual.({1, 0}, 5), usual.({1, 1}, 90), usual.({1, 2}, nil), usual.({1, 3}, 20)]
+    assert Enum.map(Plan.fair(one, []), & &1.id) == [{1, 1}, {1, 2}, {1, 3}, {1, 0}]
+    long = for i <- 0..3, do: usual.({1, i}, 1000)
+    both = long ++ [usual.({2, 0}, 10)]
+    assert hd(Plan.fair(both, [])).id == {2, 0}
+    assert hd(Plan.fair(both, [], %{1 => 1100})).id == {1, 0}
+  end
+
   test "work from two PCs takes turns" do
     queued = [task({1, 0}), task({1, 1}), task({1, 2}), task({2, 0}, home: "b"), task({2, 1}, home: "b")]
     assert Enum.map(Plan.fair(queued, []), & &1.home) == ["a", "b", "a", "b", "a"]
@@ -208,5 +243,7 @@ defmodule Pool.PureTest do
   test "a load line is read" do
     Host.keys()
     assert %{cpu: 12, idle: 30} = Host.parse("cpu=12 idle=30")
+    assert %{cpu_temp: 71, top: "my game.exe", top_cpu: 40} = Host.parse("cpu_temp=71 top_cpu=40 top=my%20game.exe")
+    assert %{top: ""} = Host.parse("top=")
   end
 end

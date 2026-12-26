@@ -104,6 +104,36 @@ defmodule Pool.QueueTest do
     assert error =~ "exit code 1"
   end
 
+  test "a failure that would only come back is not tried again", c do
+    type = %{name: "t", files: ["sub/**"], run: ["x"], needs: %{cores: 1, ram_mb: 100}, final: ["stopped after"]}
+    File.write!(Path.join(c.dir, "tasks/t.json"), Jason.encode!(type))
+    report(c.q, "a")
+    report(c.q, "b")
+    {:ok, _} = Queue.submit(order(c, ["1", "2"]), c.q)
+    [one, two] = given(2)
+    job(one, c.q, {:failed, "stopped after 300 seconds"})
+    refute_receive {:given, _, _}, 100
+    # Another failure still gets its second try.
+    job(two, c.q, {:failed, "exit code 1"})
+    done(c.q, hd(given(1)))
+    assert %{status: :failed, done: 1} = settled(c.q)
+  end
+
+  test "pieces that took longest before are handed out first", c do
+    today = NaiveDateTime.local_now() |> NaiveDateTime.to_date()
+    File.mkdir_p!(Path.join(c.dir, "data/usage"))
+    line = fn item, s -> ["j", System.os_time(:second) - 5, "x", "t", item, "a", 1, s, "done", nil, "a-0", 1, false] end
+    lines = for {item, s} <- [{"1", 3}, {"2", 80}, {"3", 20}], do: [Jason.encode!(line.(item, s)), "\n"]
+    File.write!(Path.join(c.dir, "data/usage/a-#{Calendar.strftime(today, "%Y-%m")}.jsonl"), lines)
+    {:ok, _} = Queue.submit(order(c, ~w(1 2 3)), c.q)
+    report(c.q, "a", %{cores: 1})
+    [{_, spec} = x] = given(1)
+    assert spec.vars["item"] == "2"
+    done(c.q, x)
+    [{_, spec}] = given(1)
+    assert spec.vars["item"] == "3"
+  end
+
   test "a failure on one PC only is remembered, and what the last try left is kept", c do
     report(c.q, "a")
     report(c.q, "b")

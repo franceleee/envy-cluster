@@ -74,7 +74,7 @@ defmodule Pool.Web.Dashboard do
           <h1>Envy Pool</h1>
           <p>{summary(@view)}</p>
         </div>
-        <.link navigate="/usage">Usage</.link>
+        <.link navigate="/usage">Usage and temperatures</.link>
       </header>
       <p class="offline" role="status">The pool service does not answer. Open Envy Pool from the desktop to start it.</p>
 
@@ -92,6 +92,13 @@ defmodule Pool.Web.Dashboard do
             <.meter name="Memory" value={ram(n.report)} text={"#{gb(n.report.ram_free)} GB free of #{gb(n.report.ram_total)}"} />
             <.meter name="Graphics" value={n.report.gpu} text={"#{n.report.gpu}%"} />
           </div>
+          <p :if={n.report} class="heat">
+            <span>Temperature</span>
+            <span :for={{what, t, limit} <- [{"CPU", n.report[:cpu_temp], 90}, {"GPU", n.report[:gpu_temp], 85}]} class="num">
+              {what} <%= if t in [nil, 0] do %><b>–</b><% else %><b class={t >= limit && "error"}>{t} °C{if t >= limit, do: ", hot"}</b><% end %>
+            </span>
+          </p>
+          <p :if={n.report && n.report[:cpu_temp] in [nil, 0]} class="small">Open MSI Afterburner on this PC to see its temperature.</p>
           <p class="small">{n.cpu}</p>
           <p :if={n.link} class="small">{n.link}</p>
         </article>

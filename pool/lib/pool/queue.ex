@@ -46,7 +46,7 @@ defmodule Pool.Queue do
 
       if found == [] and type["files"] != [],
         do: {:error, "found none of the files this task type needs in #{project}"},
-        else: GenServer.call(server, {:submit, type, name, project, params, items, snapshot})
+        else: GenServer.call(server, {:submit, type, name, project, params, items, snapshot, Pool.Usage.usual(type["name"], name)})
     end
   end
 
@@ -169,7 +169,7 @@ defmodule Pool.Queue do
   def terminate(_, s), do: save(s)
 
   @impl true
-  def handle_call({:submit, type, name, project, params, items, snapshot}, _, s) do
+  def handle_call({:submit, type, name, project, params, items, snapshot, usual}, _, s) do
     id = {s.next, s.me}
     parts = Enum.chunk_every(items, type["per_task"] || 1)
     cache = if c = type["prepare"], do: {c["cache"], elem(snapshot, 0)}
@@ -185,6 +185,8 @@ defmodule Pool.Queue do
            type: type["name"],
            item: title(part),
            items: part,
+           # How long it took before, if it is known.
+           usual: usual[title(part)],
            needs: Type.needs(type),
            cache: cache,
            status: :queued,
@@ -691,6 +693,9 @@ defmodule Pool.Queue do
     key = {t.type, t.node}
     each = took / length(t.items)
     seconds = Map.update(s.seconds, key, each, &(&1 * 0.7 + each * 0.3))
+    # Slower or faster than usual for this very piece.
+    speed = t[:usual] && took / t.usual
+    seconds = if speed, do: Map.update(seconds, {:speed, t.type, t.node}, speed, &(&1 * 0.7 + speed * 0.3)), else: seconds
     t = %{idle(t) | status: :done, seconds: took, files: files, done_by: t.node, done_key: t.key, error: nil}
     %{s | seconds: seconds} |> put_task(t) |> settle(elem(t.id, 0))
   end
@@ -718,7 +723,9 @@ defmodule Pool.Queue do
   defp job(s, t, {:failed, why, files}) do
     t = %{t | fails: t.fails + 1, avoid: Enum.uniq([t.node | t.avoid])}
     s = event(s, "#{t.item} failed on #{label(s, t.node)}: #{why}")
-    last? = t.fails >= (s.batches[elem(t.id, 0)].type["tries"] || @tries)
+    type = s.batches[elem(t.id, 0)].type
+    # Some failures come back on every PC. Trying those again only takes the time of work that can succeed.
+    last? = t.fails >= (type["tries"] || @tries) or String.contains?(why, type["final"] || [])
     ended = %{idle(t) | status: if(last?, do: :failed, else: :queued), error: why, files: files, done_key: t.key}
     # Kept when the next try works: a failure on one PC only is worth knowing.
     ended = Map.put(ended, :earlier, if(last?, do: nil, else: "#{label(s, t.node)}: #{why}"))
@@ -863,7 +870,7 @@ defmodule Pool.Queue do
       running = for {_, %{status: :running} = t} <- s.tasks, do: t
 
       queued
-      |> Plan.fair(running)
+      |> Plan.fair(running, Map.new(s.batches, fn {id, b} -> {id, now_s() - b.made} end))
       |> Plan.assign(rooms(s), s.seconds)
       |> Enum.reduce(s, fn {id, node}, s -> give(s, s.tasks[id], node) end)
     end
