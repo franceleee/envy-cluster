@@ -11,23 +11,31 @@ function Clear-Own {
     foreach ($d in Get-ChildItem $own -Directory -Force) { if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($d.FullName) } }
     if (-not (Get-ChildItem $own -Directory -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) { Remove-Item $own -Recurse -Force }
 }
+# "films: 55 passed, 0 failed", or without the part in front.
+$ending = '^(\w+: )?\d+ passed, \d+ failed'
 Clear-Own
 New-Item -ItemType Directory $own -Force | Out-Null
 foreach ($d in Get-ChildItem $Files.Replace("/", "\") -Directory) { if ($d.Name -ne "saves") { New-Item -ItemType Junction "$own\$($d.Name)" -Target $d.FullName | Out-Null } }
 # And the loose files, such as genera.json: without that one no game opens.
 Get-ChildItem $Files.Replace("/", "\") -File | Copy-Item -Destination $own
-# The demo wants a file for its picture, the others a folder.
-$to = if ($Check -eq "verify_demo") { "$Out\demo.png" } else { $Out }
-$said = & $Godot --path "$own\godot_demo" --script "res://tests/$Check.gd" -- $to 2>&1 | ForEach-Object { "$_" }
-$code = $LASTEXITCODE
+# The demo wants a file for its picture, the films which part to do, the others a folder.
+$runs = switch ($Check) { "verify_demo" { "$Out\demo.png" } "verify_films" { "films", "scenes" } default { $Out } }
+$said = @(); $code = 0; $ends = 0
+foreach ($to in @($runs)) {
+    $one = @(& $Godot --path "$own\godot_demo" --script "res://tests/$Check.gd" -- $to 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+    if ($one -match $ending) { $ends++ }
+    $said += $one
+}
 Clear-Own
 [IO.File]::WriteAllLines("$Out\$Check.txt", [string[]]$said)
 $bad = @($said | Where-Object { $_ -match '^FAIL|SCRIPT ERROR|SHADER ERROR|Parse Error' })
-$end = @($said | Where-Object { $_ -match '^\d+ passed, \d+ failed' })
-if ($code -ne 0 -or $bad -or -not $end) {
+$end = @($said | Where-Object { $_ -match $ending })
+if ($ends -lt @($runs).Count) { $end += "it stopped before the end" }
+if ($code -ne 0 -or $bad -or $ends -lt @($runs).Count) {
     $bad | Select-Object -First 2
-    if ($end) { $end[-1] } else { "it stopped before the end" }
+    $end -join ", "
     exit 1
 }
-$end[-1]
+$end -join ", "
 exit 0
