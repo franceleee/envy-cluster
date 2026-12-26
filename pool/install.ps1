@@ -11,10 +11,16 @@
 param([switch]$Uninstall, [switch]$Release, [switch]$Setup, [string]$Invite, [string]$Root, [string]$OnThisPc, [string]$Node)
 
 $ErrorActionPreference = "Stop"
-# Some shells, such as Git Bash, do not say who you are. Without a name the keys would be open to an account that does not exist.
-if (-not $env:USERNAME) { $env:USERNAME = [Environment]::UserName }
 $task = "Envy Pool"
 $desk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Envy Pool.lnk"
+
+# Only this account and Windows itself may read the keys, or ssh refuses them. By number and not by name: on a PC that has the same
+# name as its user, the name means the PC. That mistake of earlier versions is taken away.
+function Protect-Folder([string]$Folder) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if ($sid.AccountDomainSid) { icacls $Folder /remove:g "*$($sid.AccountDomainSid.Value)" /Q | Out-Null }
+    icacls $Folder /inheritance:r /grant:r "*$($sid.Value):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
+}
 
 # So that "pool" works in every new terminal. The other entries stay exactly as they are.
 function Set-PoolPath([string]$Folder, [bool]$There) {
@@ -57,7 +63,7 @@ if ($OnThisPc) {
         if ($LASTEXITCODE -ne 0) { throw "Could not build $($b[1])" }
     }
     # Only this account may read the shared secret.
-    icacls "$root\data" /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" /Q | Out-Null
+    Protect-Folder "$root\data"
     # The new scripts may prepare in another way.
     Remove-Item "$root\data\cache\*\ready", "$root\data\cache\*\failed" -ErrorAction SilentlyContinue
     # Thousands of copied and compiled files that nobody searches for.
@@ -148,7 +154,7 @@ if ($Setup) {
         $Node = $invitation.for
         $root = if ($want) { $want } elseif (Test-Path "E:\") { "E:\dev\envy-pool" } else { "C:\dev\envy-pool" }
         New-Item -ItemType Directory "$root\data\ssh" -Force | Out-Null
-        icacls "$root\data" /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" /Q | Out-Null
+        Protect-Folder "$root\data"
         [IO.File]::WriteAllText("$root\data\ssh\key", $invitation.key)
         [IO.File]::WriteAllText("$root\data\ssh\known_hosts", $invitation.known_hosts)
         $here = "$root\data\ssh".Replace("\", "/")
