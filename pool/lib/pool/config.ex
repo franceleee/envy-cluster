@@ -32,6 +32,7 @@ defmodule Pool.Config do
            thirst: if(p["laptop"], do: 0, else: 1),
            port: p["port"],
            gpu_slots: p["gpu_slots"] || 0,
+           battery_min: p["battery_min"],
            tools: p["tools"] || %{},
            env: p["env"] || %{},
            web_port: p["web_port"],
@@ -64,9 +65,14 @@ defmodule Pool.Config do
     # A PC without a drive E: has the same folders on the drive of the pool.
     <<drive::binary-size(1), _::binary>> = get().home
 
-    for {name, <<_, rest::binary>> = pattern} <- get().tools,
-        [path | _] <- [Path.wildcard(pattern) ++ Path.wildcard(drive <> rest)],
+    # A program can have several places. The first one that is there counts.
+    for {name, places} <- get().tools,
+        found = for(<<_, rest::binary>> = place <- List.wrap(places), p <- [place, drive <> rest], path <- Path.wildcard(p), do: path),
+        [path | _] <- [found],
         into: %{},
         do: {name, path}
   end
+
+  @doc "What jobs get on top of the usual environment. A folder that is not on this PC is left out: then its own setting counts."
+  def env, do: Map.reject(get().env, fn {_, v} -> v =~ ~r/^[A-Za-z]:[\\\/]/ and not File.exists?(v) end)
 end

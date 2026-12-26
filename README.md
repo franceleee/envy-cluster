@@ -16,7 +16,7 @@ Two-laptop LAN worker setup pairing **HP-ENVY** (Ryzen 5 5625U, 32 GB RAM) with 
 - Run `setup-main-sshd.ps1` once as Administrator on `HP-ENVY` (includes automatic `winget` fallback to `Microsoft.OpenSSH.Preview` for Windows 11 Insider Preview).
 - `HP-ENVY` connects to `HP-ENVY-4700U` via `ssh worker` (`192.168.86.194`).
 - `HP-ENVY-4700U` connects back to `HP-ENVY` via `ssh main` (`192.168.86.196`).
-- `cluster.json` lists all nodes (`main`, `worker`, and the placeholder `desktop` 2080 Ti node) so agents can see which machines are available and route jobs appropriately.
+- `cluster.json` lists all nodes (`main`, `worker`, and `desktop`, which is Franz-Desktop with a GTX 1080) so agents can see which machines are available and route jobs appropriately.
 
 ## Everyday commands (run from `HP-ENVY`)
 - `.\worker-status.ps1` — Check CPU, RAM, disk space, battery, and installed tools on `HP-ENVY-4700U`.
@@ -48,7 +48,7 @@ For Phloem:
 | Processor | what other programs use, plus 1 thread, or a quarter of them when you touched the PC in the last 2 minutes, or a third with a full screen app |
 | Graphics | fewer jobs the more others use it, none from about half |
 | Memory | 1.5 GB, or 2.5 GB with a full screen app |
-| On battery | everything, jobs wait |
+| On battery | everything, jobs wait (unless `battery_min` is set for that PC in `cluster.json`, in which case jobs run down to that percentage) |
 
 Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room. When two PCs would finish a piece about as fast, a laptop goes before a desktop, because it needs less electricity.
 
@@ -111,7 +111,9 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 2. On the new PC, download `Envy-Pool-Setup.zip` from the [releases](https://github.com/franceleee/envy-cluster/releases) and unpack it.
 3. Bring the invitation on a USB stick, put it next to the installer, and start **Install Envy Pool.cmd**. It installs, starts and joins by itself, and deletes the invitation there. Delete the other copies too: it is a key.
 
-No admin rights, SSH server or open port are needed on the new PC. For Phloem's work it needs Rust, installed as usual, and the folder `dev\toolchains\godot` of a laptop; the installer says what is missing. A later version installs over it without an invitation.
+A PC that can already log in to `HP-ENVY` by SSH can fetch both with `scp` instead of a USB stick. `Franz-Desktop` was added that way.
+
+No admin rights, SSH server or open port are needed on the new PC. It connects to the laptops by itself, they cannot connect to it. For Phloem's work it needs Rust, installed as usual, and the folder `dev\toolchains\godot` of a laptop; the installer says what is missing. A later version installs over it without an invitation.
 
 ## Is it being used? (`ssh-usage`)
 Open **SSH Usage** from the Start menu on `HP-ENVY`. It says whether the setup was used today, shows real work per day, and lists every connection. A new connection from `HP-ENVY` shows up within seconds and is confirmed from the worker's log about 20 seconds later.

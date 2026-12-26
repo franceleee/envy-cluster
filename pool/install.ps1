@@ -31,8 +31,9 @@ function Set-PoolPath([string]$Folder, [bool]$There) {
 if ($OnThisPc) {
     $root = $OnThisPc
     Stop-ScheduledTask $task -ErrorAction SilentlyContinue
-    # Only the pool's own programs: those that run from its folder.
+    # Only the pool's own programs: those that run from its folder, plus any orphaned pool SSH tunnels.
     Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '127\.0\.0\.1:4770\d:127\.0\.0\.1:4770\d' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 800
     if ($Uninstall) {
         Unregister-ScheduledTask $task -Confirm:$false -ErrorAction SilentlyContinue
@@ -95,7 +96,7 @@ if ($Invite) {
     $mine = [regex]::Match([IO.File]::ReadAllText("$root\start.cmd"), 'POOL_NODE=(\S+)').Groups[1].Value
     $pcs = @(([IO.File]::ReadAllText("$root\cluster.json") | ConvertFrom-Json).nodes)
     if ($Invite -notin $pcs.alias -or $Invite -eq $mine) { throw "Which PC? One of: $(($pcs.alias | Where-Object { $_ -ne $mine }) -join ', ')" }
-    $known = @($pcs | Where-Object { $_.status -eq "online" -and $_.alias -ne $Invite })
+    $known = @($pcs | Where-Object { $_.status -eq "online" -and $_.ip -ne "TBD" -and $_.alias -ne $Invite })
     $key = Join-Path ([IO.Path]::GetTempPath()) "envy-pool-$PID"
     cmd /c "ssh-keygen -q -t ed25519 -N `"`" -C envy-pool-$Invite -f `"$key`""
     if ($LASTEXITCODE -ne 0) { throw "Could not make a key" }
@@ -177,7 +178,13 @@ $repo   = Split-Path $PSScriptRoot
 function Invoke-Worker([string]$Script) {
     $full = "`$ProgressPreference = 'SilentlyContinue'; `$ErrorActionPreference = 'Stop'; $Script"
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($full))
-    ssh -n worker "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -notmatch '^\*\*|CLIXML|^<Objs' } | Out-Host
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        ssh -n worker "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -notmatch '^\*\*|CLIXML|^<Objs' } | Out-Host
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     if ($LASTEXITCODE -ne 0) { throw "That failed on the worker" }
 }
 

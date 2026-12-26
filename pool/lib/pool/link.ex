@@ -101,6 +101,12 @@ defmodule Pool.Link do
     if File.exists?(own), do: ["-F", own], else: []
   end
 
+  # The one of Windows. Git brings another, which reads settings and keys in its own way.
+  defp program do
+    windows = Path.join(System.get_env("SystemRoot", "C:/Windows"), "System32/OpenSSH/ssh.exe")
+    if File.exists?(windows), do: windows, else: System.find_executable("ssh")
+  end
+
   defp say(s, what), do: Pool.Queue.link(s.name, what)
 
   defp again(s) do
@@ -110,13 +116,15 @@ defmodule Pool.Link do
 
   defp join(s) do
     if Node.connect(s.node) == true do
+      local = Pool.Host.version()
+
       case version(s.node) do
-        v when v == unquote(Mix.Project.config()[:version]) ->
+        ^local ->
           {:noreply, %{s | mine: true}}
 
         other ->
           # Newer than this or older: they would misunderstand each other.
-          say(s, "has version #{other || "0.1"}, this PC #{Pool.Host.version()}: run install.ps1")
+          say(s, "has version #{other || "0.1"}, this PC #{local}: run install.ps1")
           Node.disconnect(s.node)
           again(s)
       end
@@ -158,7 +166,7 @@ defmodule Pool.Link do
 
   defp open_tunnel(s) do
     port = s.pc.port
-    ssh = System.find_executable("ssh") || raise "ssh was not found"
+    ssh = program() || raise "ssh was not found"
     # A dead connection is noticed after 15 seconds. Pool-helper ends ssh together with the pool.
     options =
       ~w(-N -T -o BatchMode=yes -o ConnectTimeout=8 -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
@@ -170,7 +178,7 @@ defmodule Pool.Link do
 
   # Both shells ssh can have there understand this, cmd.exe does not.
   defp start_there(%{starting: nil, pc: %{home: home}} = s) when is_binary(home) do
-    ssh = System.find_executable("ssh")
+    ssh = program()
     order = ~s(if (-not (Test-Path '#{home}/data/stopped'\)\) { schtasks /run /tn 'Envy Pool' })
 
     task =

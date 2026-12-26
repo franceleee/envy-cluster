@@ -15,9 +15,9 @@ defmodule Pool.PureTest do
     battery: 100,
     cores: 8
   }
-  defp after_reports(list, cores \\ 8) do
+  defp after_reports(list, cores \\ 8, battery_min \\ nil) do
     reports = Enum.map(list, &Map.merge(%{@quiet | cores: cores}, &1))
-    Policy.may(Enum.reduce(reports, Policy.new(), &Policy.update(&2, &1)), List.last(reports), 2)
+    Policy.may(Enum.reduce(reports, Policy.new(), &Policy.update(&2, &1)), List.last(reports), 2, battery_min)
   end
 
   test "what the owner leaves free is used, with a margin" do
@@ -25,6 +25,8 @@ defmodule Pool.PureTest do
     assert %{mode: :light, cores: 6} = after_reports([%{user_cpu: 2, idle: 3}])
     assert %{mode: :light, cores: 9} = after_reports([%{user_cpu: 2, idle: 3}], 12)
     assert %{mode: :battery, cores: 0, limit: 0, gpu: 0} = after_reports([%{ac: 0}])
+    assert %{mode: :free, cores: 7, gpu: 2} = after_reports([%{ac: 0, battery: 55, user_cpu: 2}], 8, 30)
+    assert %{mode: :battery, cores: 0, limit: 0, gpu: 0} = after_reports([%{ac: 0, battery: 25}], 8, 30)
     assert after_reports([%{ram_free: 1000}]).ram == 0
   end
 

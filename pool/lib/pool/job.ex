@@ -200,7 +200,7 @@ defmodule Pool.Job do
 
   defp start(s, step, words) do
     env =
-      for {k, v} <- Map.merge(Pool.Config.get().env, s.spec.env) do
+      for {k, v} <- Map.merge(Pool.Config.env(), s.spec.env) do
         [v] = Pool.Type.fill([v], s.vars)
         {to_charlist(k), to_charlist(v)}
       end

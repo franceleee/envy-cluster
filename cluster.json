@@ -23,6 +23,7 @@
         "port": 47700,
         "home": "E:/dev/envy-pool",
         "laptop": true,
+        "battery_min": 30,
         "gpu_slots": 2,
         "tools": { "cargo": "E:/dev/toolchains/cargo-home/bin/cargo.exe" },
         "env": { "CARGO_HOME": "E:\\dev\\toolchains\\cargo-home", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }
@@ -48,15 +49,22 @@
     },
     {
       "alias": "desktop",
-      "hostname": "TBD",
+      "hostname": "Franz-Desktop",
       "ip": "TBD",
       "user": "franz",
-      "status": "offline",
-      "cpu": "Desktop CPU",
-      "ram_gb": 0,
-      "gpu": "NVIDIA RTX 2080 Ti (11 GB VRAM)",
+      "status": "online",
+      "cpu": "AMD Ryzen 5 2600X (6C/12T)",
+      "ram_gb": 48,
+      "gpu": "NVIDIA GTX 1080 (8 GB VRAM)",
       "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"],
-      "pool": { "port": 47702, "home": "E:/dev/envy-pool", "gpu_slots": 1, "gpu_gb": 11, "tools": { "cargo": "C:/Users/*/.cargo/bin/cargo.exe" } }
+      "pool": {
+        "port": 47702,
+        "home": "E:/dev/envy-pool",
+        "gpu_slots": 1,
+        "gpu_gb": 8,
+        "tools": { "cargo": ["E:/dev/toolchains/cargo-home/bin/cargo.exe", "C:/Users/*/.cargo/bin/cargo.exe"] },
+        "env": { "CARGO_HOME": "E:\\dev\\toolchains\\cargo-home", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }
+      }
     }
   ]
 }
