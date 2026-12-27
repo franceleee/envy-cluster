@@ -1143,6 +1143,20 @@ def start_dashboard_server(
                 self.wfile.write(body)
                 return
 
+            if path in ("/agent/desktop_agent.ps1", "/agent/install-desktop-agent.ps1"):
+                fname = path.rsplit("/", 1)[-1]
+                fpath = Path(__file__).resolve().parent / fname
+                if not fpath.exists():
+                    self._send_json(404, {"error": f"{fname} not found"})
+                    return
+                raw = fpath.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if path == "/api/dashboard":
                 try:
                     qs = parse_qs(parsed.query)
