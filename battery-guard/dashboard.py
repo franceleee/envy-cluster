@@ -210,29 +210,38 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="card" id="card-batt-chart">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-      <h2 style="margin:0" id="chart-title">Charge &amp; Pack Voltage History</h2>
-      <div class="legend" id="chart-legend">
-        <span><i class="swatch" style="background:#58a6ff"></i>Charge %</span>
-        <span><i class="swatch" style="background:#d29922"></i>Pack Voltage (V)</span>
-        <span><i class="swatch box" style="background:#3fb950"></i>AC Online</span>
+  <div class="two" id="batt-charts-row">
+    <div class="card clickable" onclick="openMetric('pct')">
+      <div class="card-head" style="margin-bottom:8px">
+        <h2 style="margin:0">Battery Charge (%)</h2>
+        <span class="drill-hint">Full history &rarr;</span>
       </div>
+      <svg id="chart-pct" viewBox="0 0 600 190" preserveAspectRatio="none" style="height:190px"></svg>
     </div>
-    <svg id="chart" viewBox="0 0 1000 230" preserveAspectRatio="none"></svg>
+    <div class="card clickable" onclick="openMetric('voltage_v')">
+      <div class="card-head" style="margin-bottom:8px">
+        <h2 style="margin:0">Pack Voltage (V)</h2>
+        <span class="drill-hint">Full history &rarr;</span>
+      </div>
+      <svg id="chart-volt" viewBox="0 0 600 190" preserveAspectRatio="none" style="height:190px"></svg>
+    </div>
   </div>
 
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-      <h2 style="margin:0">Power (W) &amp; Temperature (&deg;C) History</h2>
-      <div class="legend">
-        <span><i class="swatch" style="background:#3fb950"></i>Wall/UPS (W)</span>
-        <span><i class="swatch" style="background:#bc8cff"></i>CPU Pkg (W)</span>
-        <span><i class="swatch" style="background:#f0883e"></i>GPU (W)</span>
-        <span><i class="swatch" style="background:#f85149"></i>Temp (&deg;C)</span>
+  <div class="two" id="sys-charts-row">
+    <div class="card clickable" id="card-pwr-chart" onclick="openPowerChartMetric()">
+      <div class="card-head" style="margin-bottom:8px">
+        <h2 style="margin:0" id="pwr-chart-title">Power Draw (W)</h2>
+        <div class="legend" id="pwr-chart-legend"></div>
       </div>
+      <svg id="chart-pwr" viewBox="0 0 600 190" preserveAspectRatio="none" style="height:190px"></svg>
     </div>
-    <svg id="chart-sys" viewBox="0 0 1000 210" preserveAspectRatio="none"></svg>
+    <div class="card clickable" onclick="openMetric('temp_c')">
+      <div class="card-head" style="margin-bottom:8px">
+        <h2 style="margin:0" id="temp-chart-title">Temperature (&deg;C)</h2>
+        <span class="drill-hint">Full history &rarr;</span>
+      </div>
+      <svg id="chart-temp" viewBox="0 0 600 190" preserveAspectRatio="none" style="height:190px"></svg>
+    </div>
   </div>
 
   <div class="two" id="batt-bottom-row">
@@ -786,99 +795,102 @@ function renderTabs(hosts) {
   }).join('');
 }
 
-function renderChart(pts, band, monitorOnly) {
-  const svg = document.getElementById('chart');
-  if (!pts || pts.length < 2) { svg.innerHTML = '<text x="20" y="115" fill="#8b949e">Collecting history points (1 sample/min)...</text>'; return; }
-  const W = 1000, H = 230, padL = 42, padR = 54, padT = 14, padB = 24;
-  const cw = W - padL - padR, ch = H - padT - padB;
-  const t0 = pts[0].ts, t1 = Math.max(t0 + 60, pts[pts.length - 1].ts);
-  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
-  const y = p => padT + (1 - Math.max(0, Math.min(100, p)) / 100) * ch;
+let currentHasBattery = true;
 
-  let out = '';
-  if (!monitorOnly && band) {
-    const yHi = y(band.high_pct), yLo = y(band.low_pct);
-    out += `<rect x="${padL}" y="${yHi}" width="${cw}" height="${Math.max(2, yLo - yHi)}" fill="rgba(88,166,255,0.12)" />`;
+function openPowerChartMetric() {
+  openMetric(currentHasBattery ? 'pkg_power_w' : 'gpu_power_w');
+}
+
+function renderSingleChart(svgId, series, opts) {
+  const svg = document.getElementById(svgId);
+  if (!svg) return;
+  const o = opts || {};
+  const validSeries = (series || []).filter(s => s.pts && s.pts.length >= 2);
+  if (!validSeries.length) {
+    svg.innerHTML = `<text x="16" y="96" fill="#8b949e" font-size="12">${o.empty || 'Collecting samples (1/min)...'}</text>`;
+    return;
   }
-  for (const g of [0, 25, 50, 75, 100]) {
-    const yg = y(g);
-    out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
-    out += `<text x="6" y="${yg+4}" fill="#8b949e" font-size="11">${g}%</text>`;
-  }
-  for (let i = 0; i < pts.length - 1; i++) {
-    const shaded = monitorOnly ? pts[i].ac : pts[i].plug;
-    if (shaded) {
-      const x1 = x(pts[i].ts), x2 = x(pts[i+1].ts);
-      out += `<rect x="${x1}" y="${padT}" width="${Math.max(1, x2 - x1)}" height="${ch}" fill="rgba(63,185,80,0.08)" />`;
+  const W = 600, H = 190, padL = 48, padR = 12, padT = 12, padB = 22;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const allPts = validSeries.flatMap(s => s.pts);
+  const t0 = Math.min(...allPts.map(p => p.ts));
+  const t1 = Math.max(t0 + 60, Math.max(...allPts.map(p => p.ts)));
+  let vMin = o.min != null ? o.min : Math.min(...allPts.map(p => p.v));
+  let vMax = o.max != null ? o.max : Math.max(...allPts.map(p => p.v));
+  if (o.min == null || o.max == null) {
+    if (vMax === vMin) {
+      const pad = Math.max(1, Math.abs(vMax) * 0.05);
+      if (o.min == null) vMin -= pad;
+      if (o.max == null) vMax += pad;
+    } else {
+      const pad = (vMax - vMin) * 0.1;
+      if (o.min == null) vMin = Math.max(o.floor != null ? o.floor : -Infinity, vMin - pad);
+      if (o.max == null) vMax += pad;
     }
   }
-  const mvs = pts.map(p => p.mv).filter(v => v != null && v > 0);
-  if (mvs.length >= 2) {
-    const vMin = Math.floor((Math.min(...mvs) - 150) / 100) * 100;
-    const vMax = Math.ceil((Math.max(...mvs) + 150) / 100) * 100;
-    const yv = v => padT + (1 - (v - vMin) / Math.max(100, vMax - vMin)) * ch;
-    const vPath = pts.filter(p => p.mv != null && p.mv > 0).map(p => `${x(p.ts).toFixed(1)},${yv(p.mv).toFixed(1)}`).join(' ');
-    out += `<polyline fill="none" stroke="#d29922" stroke-width="1.6" stroke-opacity="0.85" points="${vPath}" />`;
-    out += `<text x="${W-padR+5}" y="${padT+8}" fill="#d29922" font-size="10">${(vMax/1000).toFixed(1)}V</text>`;
-    out += `<text x="${W-padR+5}" y="${padT+ch}" fill="#d29922" font-size="10">${(vMin/1000).toFixed(1)}V</text>`;
+  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
+  const y = v => padT + (1 - Math.max(0, Math.min(1, (v - vMin) / Math.max(1e-6, vMax - vMin)))) * ch;
+
+  let out = '';
+  // Optional AC/Plug shading
+  if (o.shadePts && o.shadePts.length >= 2) {
+    for (let i = 0; i < o.shadePts.length - 1; i++) {
+      if (o.shadePts[i].shaded) {
+        const x1 = x(o.shadePts[i].ts), x2 = x(o.shadePts[i+1].ts);
+        out += `<rect x="${x1.toFixed(1)}" y="${padT}" width="${Math.max(1, x2 - x1).toFixed(1)}" height="${ch}" fill="rgba(63,185,80,0.08)" />`;
+      }
+    }
   }
-  const path = pts.filter(p => p.pct != null).map(p => `${x(p.ts).toFixed(1)},${y(p.pct).toFixed(1)}`).join(' ');
-  out += `<polyline fill="none" stroke="#58a6ff" stroke-width="2.2" points="${path}" />`;
+  const dec = o.decimals != null ? o.decimals : 0;
+  const unit = o.unit || '';
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const val = vMin + (vMax - vMin) * frac;
+    const yg = padT + (1 - frac) * ch;
+    out += `<line x1="${padL}" y1="${yg.toFixed(1)}" x2="${W-padR}" y2="${yg.toFixed(1)}" stroke="#30363d" stroke-dasharray="3,4" />`;
+    out += `<text x="4" y="${(yg+3).toFixed(1)}" fill="#8b949e" font-size="10">${val.toFixed(dec)}${unit}</text>`;
+  }
+  for (const s of validSeries) {
+    const linePts = s.pts.map(p => `${x(p.ts).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+    if (validSeries.length === 1) {
+      const area = `${x(s.pts[0].ts).toFixed(1)},${(padT+ch).toFixed(1)} ${linePts} ${x(s.pts[s.pts.length-1].ts).toFixed(1)},${(padT+ch).toFixed(1)}`;
+      out += `<polygon fill="${s.color}" fill-opacity="0.12" points="${area}" />`;
+    }
+    out += `<polyline fill="none" stroke="${s.color}" stroke-width="${s.width || 2.0}" points="${linePts}" />`;
+  }
   const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-  out += `<text x="${padL}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t0)}</text>`;
-  out += `<text x="${W-padR-45}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t1)}</text>`;
+  out += `<text x="${padL}" y="${H-5}" fill="#8b949e" font-size="10">${fmt(t0)}</text>`;
+  out += `<text x="${W-padR}" y="${H-5}" fill="#8b949e" font-size="10" text-anchor="end">${fmt(t1)}</text>`;
   svg.innerHTML = out;
 }
 
-function renderSysChart(pts) {
-  const svg = document.getElementById('chart-sys');
-  const valid = (pts || []).filter(p => p.w != null || p.gpu_w != null || p.wall_w != null || p.temp != null);
-  if (valid.length < 2) {
-    svg.innerHTML = '<text x="20" y="105" fill="#8b949e">Collecting power &amp; temperature samples (1 sample/min)...</text>';
-    return;
+function renderOverviewCharts(pts, hasBattery, monitorOnly) {
+  const rows = pts || [];
+  if (hasBattery) {
+    const pctPts = rows.filter(p => p.pct != null).map(p => ({ts: p.ts, v: p.pct}));
+    const shadePts = rows.map(p => ({ts: p.ts, shaded: monitorOnly ? Boolean(p.ac) : Boolean(p.plug)}));
+    renderSingleChart('chart-pct', [{pts: pctPts, color: '#58a6ff', width: 2.2}], {min: 0, max: 100, unit: '%', decimals: 0, shadePts});
+
+    const vPts = rows.filter(p => p.mv != null && p.mv > 0).map(p => ({ts: p.ts, v: p.mv / 1000}));
+    renderSingleChart('chart-volt', [{pts: vPts, color: '#d29922', width: 2.0}], {unit: 'V', decimals: 2});
   }
-  const W = 1000, H = 210, padL = 46, padR = 54, padT = 14, padB = 24;
-  const cw = W - padL - padR, ch = H - padT - padB;
-  const t0 = valid[0].ts, t1 = Math.max(t0 + 60, valid[valid.length - 1].ts);
-  const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
 
-  const allW = valid.flatMap(p => [p.w, p.gpu_w, p.wall_w]).filter(v => v != null);
-  const wMax = allW.length ? Math.max(10, Math.ceil((Math.max(...allW) + 2) / 5) * 5) : 30;
-  const yw = w => padT + (1 - Math.max(0, Math.min(wMax, w)) / wMax) * ch;
+  const pwrSeries = [];
+  const legendItems = [];
+  const wallPts = rows.filter(p => p.wall_w != null).map(p => ({ts: p.ts, v: p.wall_w}));
+  const pkgPts = rows.filter(p => p.w != null).map(p => ({ts: p.ts, v: p.w}));
+  const gpuPts = rows.filter(p => p.gpu_w != null).map(p => ({ts: p.ts, v: p.gpu_w}));
+  if (wallPts.length >= 2) { pwrSeries.push({pts: wallPts, color: '#3fb950', width: 2.2}); legendItems.push(['#3fb950', 'UPS Wall']); }
+  if (gpuPts.length >= 2) { pwrSeries.push({pts: gpuPts, color: '#f0883e', width: 2.0}); legendItems.push(['#f0883e', 'GPU']); }
+  if (pkgPts.length >= 2) { pwrSeries.push({pts: pkgPts, color: '#bc8cff', width: 2.0}); legendItems.push(['#bc8cff', 'CPU Pkg']); }
 
-  const ts = valid.map(p => p.temp).filter(v => v != null);
-  const tMin = ts.length ? Math.max(0, Math.floor((Math.min(...ts) - 5) / 10) * 10) : 20;
-  const tMax = ts.length ? Math.min(110, Math.ceil((Math.max(...ts) + 5) / 10) * 10) : 90;
-  const yt = c => padT + (1 - (c - tMin) / Math.max(10, tMax - tMin)) * ch;
+  document.getElementById('pwr-chart-title').textContent = hasBattery ? 'CPU Package Power (W)' : 'Power Draw (W)';
+  document.getElementById('pwr-chart-legend').innerHTML = legendItems.map(([c, lbl]) => `<span><i class="swatch" style="background:${c}"></i>${lbl}</span>`).join('');
+  renderSingleChart('chart-pwr', pwrSeries, {floor: 0, unit: 'W', decimals: 0});
 
-  let out = '';
-  for (let i = 0; i <= 4; i++) {
-    const frac = i / 4;
-    const yg = padT + (1 - frac) * ch;
-    out += `<line x1="${padL}" y1="${yg}" x2="${W-padR}" y2="${yg}" stroke="#30363d" stroke-dasharray="3,4" />`;
-    out += `<text x="6" y="${yg+4}" fill="#bc8cff" font-size="10">${(wMax * frac).toFixed(0)}W</text>`;
-  }
-  if (ts.length >= 2) {
-    out += `<text x="${W-padR+5}" y="${padT+8}" fill="#f85149" font-size="10">${tMax}°C</text>`;
-    out += `<text x="${W-padR+5}" y="${padT+ch}" fill="#f85149" font-size="10">${tMin}°C</text>`;
-    const tPath = valid.filter(p => p.temp != null).map(p => `${x(p.ts).toFixed(1)},${yt(p.temp).toFixed(1)}`).join(' ');
-    out += `<polyline fill="none" stroke="#f85149" stroke-width="1.8" stroke-opacity="0.85" points="${tPath}" />`;
-  }
-  const drawLine = (key, color, width) => {
-    const sub = valid.filter(p => p[key] != null);
-    if (sub.length >= 2) {
-      const path = sub.map(p => `${x(p.ts).toFixed(1)},${yw(p[key]).toFixed(1)}`).join(' ');
-      out += `<polyline fill="none" stroke="${color}" stroke-width="${width}" points="${path}" />`;
-    }
-  };
-  drawLine('wall_w', '#3fb950', 2.2);
-  drawLine('gpu_w', '#f0883e', 1.9);
-  drawLine('w', '#bc8cff', 2.0);
-
-  const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-  out += `<text x="${padL}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t0)}</text>`;
-  out += `<text x="${W-padR-45}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t1)}</text>`;
-  svg.innerHTML = out;
+  const tPts = rows.filter(p => p.temp != null).map(p => ({ts: p.ts, v: p.temp}));
+  document.getElementById('temp-chart-title').textContent = hasBattery ? 'System Temperature (°C)' : 'GPU / System Temperature (°C)';
+  renderSingleChart('chart-temp', [{pts: tPts, color: '#f85149', width: 2.0}], {floor: 0, unit: '°', decimals: 0});
 }
 
 async function refresh() {
@@ -893,6 +905,7 @@ async function refresh() {
   const m = d.metrics || {};
   const monitorOnly = Boolean(m.monitor_only);
   const hasBattery = m.has_battery !== false;
+  currentHasBattery = hasBattery;
   const hostLabel = hb.host || (hosts.find(h => h.id === selectedHost)?.name) || selectedHost;
   const online = hb.online !== false;
 
@@ -908,7 +921,7 @@ async function refresh() {
         : (t.power_online ? '<span class="pill info">AC BYPASS</span>' : '<span class="pill off">ON BATTERY</span>')));
 
   // Toggle battery-only vs desktop cards cleanly
-  ['card-batt-pct', 'card-batt-health', 'card-batt-volt', 'card-batt-chart', 'batt-bottom-row', 'card-hp-table'].forEach(id => {
+  ['card-batt-pct', 'card-batt-health', 'card-batt-volt', 'batt-charts-row', 'batt-bottom-row', 'card-hp-table'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = hasBattery ? '' : 'none';
   });
@@ -998,8 +1011,7 @@ async function refresh() {
     ? `Total ${en.wall_kwh.toFixed(3)} kWh ($${en.cost_usd.toFixed(2)}) · 24h ${en24.wall_kwh != null ? en24.wall_kwh.toFixed(3) : '0.000'} kWh · ${en.utility || 'LADWP'} T${en.tier || 2}`
     : 'Collecting power samples...';
 
-  if (hasBattery) renderChart(m.chart, m.band, monitorOnly);
-  renderSysChart(m.chart);
+  renderOverviewCharts(m.chart, hasBattery, monitorOnly);
 
   if (!monitorOnly && !bandLoaded) {
     document.getElementById('in-low').value = m.band.low_pct;
