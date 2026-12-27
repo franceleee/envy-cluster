@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install the Energy Meter push agent Scheduled Task and Desktop dashboard shortcut on Franz-Desktop (or any Windows PC).
+  Install the zero-Python Energy Meter push agent (desktop_agent.ps1) and Desktop dashboard shortcut on Franz-Desktop.
 #>
 param(
     [string]$Server = "http://192.168.86.196:4757",
@@ -11,54 +11,71 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $TaskName = "EnergyMeterAgent"
+$StartupLink = Join-Path ([Environment]::GetFolderPath("Startup")) "EnergyMeterAgent.lnk"
 
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "Removed scheduled task '$TaskName'." -ForegroundColor Yellow
+    Remove-Item -Path $StartupLink -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed '$TaskName' scheduled task and Startup shortcut." -ForegroundColor Yellow
     return
 }
 
-# Find pythonw.exe (prefer local .venv, fallback to system pythonw/python)
-$Pyw = Join-Path $Root ".venv\Scripts\pythonw.exe"
-if (-not (Test-Path $Pyw)) {
-    $cmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $Pyw = $cmd.Source }
-}
-if (-not (Test-Path $Pyw)) {
-    $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $Pyw = $cmd.Source }
-}
-if (-not (Test-Path $Pyw)) {
-    throw "Could not find pythonw.exe or python.exe in PATH or $Root\.venv"
+$Script = Join-Path $Root "desktop_agent.ps1"
+if (-not (Test-Path $Script)) {
+    throw "Missing $Script"
 }
 
-$Script = Join-Path $Root "desktop_agent.py"
-$ArgList = "`"$Script`" --server `"$Server`" --host-id `"$HostId`""
-$Action = New-ScheduledTaskAction -Execute $Pyw -Argument $ArgList -WorkingDirectory $Root
-$TriggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$PsExe = "powershell.exe"
+$ArgList = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`" -Server `"$Server`" -HostId `"$HostId`""
 
-$Settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Days 0) `
-    -RestartCount 999 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -MultipleInstances IgnoreNew
+# Stop any older running desktop_agent processes first
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*desktop_agent.*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger $TriggerLogon `
-    -Settings $Settings `
-    -Description "Energy Meter background telemetry push agent for $env:COMPUTERNAME" `
-    -Force | Out-Null
+$FullUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$TaskInstalled = $false
+try {
+    $Action = New-ScheduledTaskAction -Execute $PsExe -Argument $ArgList -WorkingDirectory $Root
+    $TriggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $FullUser
+    $Settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Days 0) `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
 
-Start-ScheduledTask -TaskName $TaskName
-Write-Host "Installed and started scheduled task '$TaskName' -> $Server (host_id=$HostId)." -ForegroundColor Green
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $Action `
+        -Trigger $TriggerLogon `
+        -Settings $Settings `
+        -Description "Energy Meter background telemetry push agent for $env:COMPUTERNAME" `
+        -Force -ErrorAction Stop | Out-Null
+
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    Remove-Item -Path $StartupLink -Force -ErrorAction SilentlyContinue
+    $TaskInstalled = $true
+    Write-Host "Installed and started Scheduled Task '$TaskName' ($FullUser) -> $Server (host_id=$HostId)." -ForegroundColor Green
+} catch {
+    Write-Host "Task Scheduler skipped ($($_.Exception.Message)); using Startup folder + background launch instead." -ForegroundColor Yellow
+}
+
+$Wsh = New-Object -ComObject WScript.Shell
+if (-not $TaskInstalled) {
+    $s1 = $Wsh.CreateShortcut($StartupLink)
+    $s1.TargetPath = $PsExe
+    $s1.Arguments = $ArgList
+    $s1.WorkingDirectory = $Root
+    $s1.WindowStyle = 7
+    $s1.Save()
+    Start-Process -FilePath $PsExe -ArgumentList $ArgList -WorkingDirectory $Root -WindowStyle Hidden
+    Write-Host "Started agent in background + created Startup shortcut: $StartupLink" -ForegroundColor Green
+}
 
 $Desktop = [Environment]::GetFolderPath("Desktop")
 $ShortcutPath = Join-Path $Desktop "Energy Meter Dashboard.lnk"
-$Wsh = New-Object -ComObject WScript.Shell
 $Sc = $Wsh.CreateShortcut($ShortcutPath)
 $Sc.TargetPath = "$Server/#$HostId"
 $Sc.Description = "Open Envy Cluster Energy Meter Dashboard"
