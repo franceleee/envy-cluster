@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -17,6 +18,7 @@ from tracker import (
     compute_metrics,
     get_metric_series,
     host_heartbeat_path,
+    record_pushed_sample,
     save_calibration_state,
     save_hp_check,
     start_calibration,
@@ -29,7 +31,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Battery Monitor</title>
+<title>Energy Meter</title>
 <style>
   :root {
     --bg: #0d1117; --card: #161b22; --line: #30363d; --ink: #e6edf3; --soft: #8b949e;
@@ -109,8 +111,8 @@ DASHBOARD_HTML = r"""<!doctype html>
 <main>
   <header class="topbar">
     <div class="brand">
-      <h1>Battery Monitor</h1>
-      <nav id="tabs" class="tabs" aria-label="Select laptop"></nav>
+      <h1>Energy Meter</h1>
+      <nav id="tabs" class="tabs" aria-label="Select computer"></nav>
     </div>
     <div class="row">
       <span id="mode-pill" class="pill info" style="display:none">MONITOR ONLY</span>
@@ -142,7 +144,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <div id="overview-view" style="display:grid;gap:18px">
   <div class="grid">
-    <div class="card clickable" onclick="openMetric('pct')">
+    <div class="card clickable" id="card-batt-pct" onclick="openMetric('pct')">
       <div class="card-head">
         <div class="soft">Battery Charge <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Real mWh vs. OS %:</b> Calculated straight from RemainingCapacity / FullChargeCapacity in milliwatt-hours via Windows WMI, instead of Windows' smoothed taskbar percentage.</span></span></div>
         <span class="drill-hint">History &rarr;</span>
@@ -150,7 +152,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi" id="k-pct">--</div>
       <div class="soft" id="k-mwh">--</div>
     </div>
-    <div class="card clickable" onclick="openMetric('full_mwh')">
+    <div class="card clickable" id="card-batt-health" onclick="openMetric('full_mwh')">
       <div class="card-head">
         <div class="soft">Pack Health <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Pack Health &amp; EFC:</b> Current FullChargeCapacity divided by factory design capacity. Note: HP Adaptive Battery Optimizer can lower reported full capacity slightly while active to protect cells.</span></span></div>
         <span class="drill-hint">History &rarr;</span>
@@ -158,7 +160,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi" id="k-health">--</div>
       <div class="soft" id="k-cycles">--</div>
     </div>
-    <div class="card clickable" onclick="openMetric('voltage_v')">
+    <div class="card clickable" id="card-batt-volt" onclick="openMetric('voltage_v')">
       <div class="card-head">
         <div class="soft" id="k-power-label">Power &amp; Float Voltage <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Float Voltage (V):</b> Average pack voltage while plugged in at 95–100% (not charging). Lets you verify whether HP Adaptive Battery Optimizer is holding a gentler float voltage instead of pinning cells at ~13.1 V.</span></span></div>
         <span class="drill-hint">History &rarr;</span>
@@ -166,9 +168,25 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="kpi" id="k-plug">--</div>
       <div class="soft" id="k-volt">--</div>
     </div>
+    <div class="card clickable" id="card-wall-pwr" style="display:none" onclick="openMetric('wall_power_w')">
+      <div class="card-head">
+        <div class="soft">Wall Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Total Wall Power (W):</b> Direct AC load watts from your CyberPower UPS when available, or estimated total wall draw from CPU + GPU + PSU overhead.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
+      <div class="kpi" id="k-wall">--</div>
+      <div class="soft" id="k-wall-sub">--</div>
+    </div>
+    <div class="card clickable" id="card-gpu" style="display:none" onclick="openMetric('gpu_power_w')">
+      <div class="card-head">
+        <div class="soft">GPU Power &amp; Temp <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Discrete GPU (nvidia-smi):</b> Live GPU watts, temperature (°C), and GPU utilization %.</span></span></div>
+        <span class="drill-hint">History &rarr;</span>
+      </div>
+      <div class="kpi" id="k-gpu">--</div>
+      <div class="soft" id="k-gpu-sub">--</div>
+    </div>
     <div class="card clickable" onclick="openMetric('pkg_power_w')">
       <div class="card-head">
-        <div class="soft" id="k-fourth-label">Package Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Package Power (W):</b> Live CPU/SoC power draw from Windows RAPL EnergyMeter, plus 24h average, peak watts, and estimated Wh consumed over the last 24 hours.</span></span></div>
+        <div class="soft" id="k-fourth-label">CPU Package Power <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Package Power (W):</b> Live CPU/SoC power draw from Windows RAPL EnergyMeter, plus 24h average, peak watts, and estimated Wh consumed over the last 24 hours.</span></span></div>
         <span class="drill-hint">History &rarr;</span>
       </div>
       <div class="kpi" id="k-pwr">--</div>
@@ -176,7 +194,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div class="card clickable" onclick="openMetric('temp_c')">
       <div class="card-head">
-        <div class="soft">Temp &amp; System <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Thermal Zone Temp (°C):</b> Live CPU/chassis thermal sensor (TSZ0) via Windows WMI, plus 24h avg/max temperature, CPU %, and RAM %.</span></span></div>
+        <div class="soft">Temp &amp; System <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Thermal Zone Temp (°C):</b> Live CPU/chassis thermal sensor via Windows WMI, plus 24h avg/max temperature, CPU %, and RAM %.</span></span></div>
         <span class="drill-hint">History &rarr;</span>
       </div>
       <div class="kpi" id="k-temp">--</div>
@@ -184,7 +202,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div class="card clickable" onclick="openEnergyView()">
       <div class="card-head">
-        <div class="soft">Energy &amp; Cost <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>LADWP R-1A Seasonal Estimate:</b> Integrates actual recorded package watts + 6 W board/screen overhead at 85% charger efficiency using LADWP R-1A Low/High season rates + 10% LA City tax. Click for Tier 1/2/3 &amp; cluster totals.</span></span></div>
+        <div class="soft">Energy &amp; Cost <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>LADWP R-1A Seasonal Estimate:</b> Integrates actual recorded wall watts (UPS direct or CPU+GPU+overhead) using LADWP R-1A Low/High season rates + 10% LA City tax. Click for Tier 1/2/3 &amp; cluster totals.</span></span></div>
         <span class="drill-hint">Breakdown &rarr;</span>
       </div>
       <div class="kpi" id="k-cost">--</div>
@@ -192,7 +210,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="card-batt-chart">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
       <h2 style="margin:0" id="chart-title">Charge &amp; Pack Voltage History</h2>
       <div class="legend" id="chart-legend">
@@ -208,14 +226,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
       <h2 style="margin:0">Power (W) &amp; Temperature (&deg;C) History</h2>
       <div class="legend">
-        <span><i class="swatch" style="background:#bc8cff"></i>Package Power (W)</span>
+        <span><i class="swatch" style="background:#3fb950"></i>Wall/UPS (W)</span>
+        <span><i class="swatch" style="background:#bc8cff"></i>CPU Pkg (W)</span>
+        <span><i class="swatch" style="background:#f0883e"></i>GPU (W)</span>
         <span><i class="swatch" style="background:#f85149"></i>Temp (&deg;C)</span>
       </div>
     </div>
     <svg id="chart-sys" viewBox="0 0 1000 210" preserveAspectRatio="none"></svg>
   </div>
 
-  <div class="two">
+  <div class="two" id="batt-bottom-row">
     <div class="card" id="plug-controls-card" style="display:none">
       <h2>Charge Band &amp; Calibration <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>Target Band:</b> Plug turns OFF at High % and back ON at Low %. Saving hot-reloads immediately without restarting the background service.</span></span></h2>
       <div class="row" style="margin-bottom:12px">
@@ -231,7 +251,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="msg" id="action-msg" style="margin-top:8px"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-hp-paste">
       <h2 id="hp-title">HP Battery Check Snapshot <span class="tip" onclick="toggleTip(event,this)">?<span class="tip-box"><b>HP Battery Check &amp; BMS:</b> Paste the report from HP Support Assistant anytime to log pack Temperature (°C), hardware Cycle Count, Current (mA), Design Capacity, and Full Charge Capacity for this laptop.</span></span></h2>
       <textarea id="hp-text" placeholder="Paste your HP Battery Check text here (Cycle count, Temperature, Current, Full Charge Capacity...)"></textarea>
       <div class="row" style="margin-top:8px;justify-content:space-between">
@@ -241,7 +261,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="msg" id="hp-msg" style="margin-top:6px"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card-trans">
       <h2 id="trans-title">Recent Power Transitions</h2>
       <table>
         <thead><tr><th>Time</th><th>State</th><th>Batt</th><th>mV</th><th>Reason</th></tr></thead>
@@ -250,7 +270,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="card-hp-table">
     <h2 id="hp-table-title">HP Battery Checks</h2>
     <table>
       <thead><tr><th>Time</th><th>Cycles</th><th>Temp</th><th>Full mWh</th><th>Design mWh</th><th>Current</th><th>Adaptive Optimizer</th></tr></thead>
@@ -281,8 +301,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button type="button" class="pill-btn" data-metric="pct" onclick="openMetric('pct')">Charge %</button>
       <button type="button" class="pill-btn" data-metric="full_mwh" onclick="openMetric('full_mwh')">Full Capacity (mWh)</button>
       <button type="button" class="pill-btn" data-metric="voltage_v" onclick="openMetric('voltage_v')">Voltage (V)</button>
-      <button type="button" class="pill-btn" data-metric="pkg_power_w" onclick="openMetric('pkg_power_w')">Package Power (W)</button>
+      <button type="button" class="pill-btn" data-metric="wall_power_w" onclick="openMetric('wall_power_w')">Wall/UPS (W)</button>
+      <button type="button" class="pill-btn" data-metric="pkg_power_w" onclick="openMetric('pkg_power_w')">CPU Power (W)</button>
+      <button type="button" class="pill-btn" data-metric="gpu_power_w" onclick="openMetric('gpu_power_w')">GPU Power (W)</button>
       <button type="button" class="pill-btn" data-metric="temp_c" onclick="openMetric('temp_c')">Temp (&deg;C)</button>
+      <button type="button" class="pill-btn" data-metric="gpu_temp_c" onclick="openMetric('gpu_temp_c')">GPU Temp (&deg;C)</button>
       <button type="button" class="pill-btn" data-metric="cpu_pct" onclick="openMetric('cpu_pct')">CPU %</button>
       <button type="button" class="pill-btn" data-metric="mem_used_pct" onclick="openMetric('mem_used_pct')">RAM %</button>
     </div>
@@ -365,7 +388,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="soft" id="e-proj-sub">--</div>
       </div>
       <div class="card">
-        <div class="soft">Combined Cluster (All Laptops)</div>
+        <div class="soft">Combined Cluster (All PCs)</div>
         <div class="kpi" id="e-cluster">--</div>
         <div class="soft" id="e-cluster-sub">--</div>
       </div>
@@ -809,7 +832,7 @@ function renderChart(pts, band, monitorOnly) {
 
 function renderSysChart(pts) {
   const svg = document.getElementById('chart-sys');
-  const valid = (pts || []).filter(p => p.w != null || p.temp != null);
+  const valid = (pts || []).filter(p => p.w != null || p.gpu_w != null || p.wall_w != null || p.temp != null);
   if (valid.length < 2) {
     svg.innerHTML = '<text x="20" y="105" fill="#8b949e">Collecting power &amp; temperature samples (1 sample/min)...</text>';
     return;
@@ -819,8 +842,8 @@ function renderSysChart(pts) {
   const t0 = valid[0].ts, t1 = Math.max(t0 + 60, valid[valid.length - 1].ts);
   const x = t => padL + ((t - t0) / (t1 - t0)) * cw;
 
-  const ws = valid.map(p => p.w).filter(v => v != null);
-  const wMax = ws.length ? Math.max(10, Math.ceil((Math.max(...ws) + 2) / 5) * 5) : 30;
+  const allW = valid.flatMap(p => [p.w, p.gpu_w, p.wall_w]).filter(v => v != null);
+  const wMax = allW.length ? Math.max(10, Math.ceil((Math.max(...allW) + 2) / 5) * 5) : 30;
   const yw = w => padT + (1 - Math.max(0, Math.min(wMax, w)) / wMax) * ch;
 
   const ts = valid.map(p => p.temp).filter(v => v != null);
@@ -839,12 +862,19 @@ function renderSysChart(pts) {
     out += `<text x="${W-padR+5}" y="${padT+8}" fill="#f85149" font-size="10">${tMax}°C</text>`;
     out += `<text x="${W-padR+5}" y="${padT+ch}" fill="#f85149" font-size="10">${tMin}°C</text>`;
     const tPath = valid.filter(p => p.temp != null).map(p => `${x(p.ts).toFixed(1)},${yt(p.temp).toFixed(1)}`).join(' ');
-    out += `<polyline fill="none" stroke="#f85149" stroke-width="1.8" stroke-opacity="0.9" points="${tPath}" />`;
+    out += `<polyline fill="none" stroke="#f85149" stroke-width="1.8" stroke-opacity="0.85" points="${tPath}" />`;
   }
-  if (ws.length >= 2) {
-    const wPath = valid.filter(p => p.w != null).map(p => `${x(p.ts).toFixed(1)},${yw(p.w).toFixed(1)}`).join(' ');
-    out += `<polyline fill="none" stroke="#bc8cff" stroke-width="2.0" points="${wPath}" />`;
-  }
+  const drawLine = (key, color, width) => {
+    const sub = valid.filter(p => p[key] != null);
+    if (sub.length >= 2) {
+      const path = sub.map(p => `${x(p.ts).toFixed(1)},${yw(p[key]).toFixed(1)}`).join(' ');
+      out += `<polyline fill="none" stroke="${color}" stroke-width="${width}" points="${path}" />`;
+    }
+  };
+  drawLine('wall_w', '#3fb950', 2.2);
+  drawLine('gpu_w', '#f0883e', 1.9);
+  drawLine('w', '#bc8cff', 2.0);
+
   const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
   out += `<text x="${padL}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t0)}</text>`;
   out += `<text x="${W-padR-45}" y="${H-6}" fill="#8b949e" font-size="11">${fmt(t1)}</text>`;
@@ -862,23 +892,46 @@ async function refresh() {
   const t = hb.telemetry || {};
   const m = d.metrics || {};
   const monitorOnly = Boolean(m.monitor_only);
+  const hasBattery = m.has_battery !== false;
   const hostLabel = hb.host || (hosts.find(h => h.id === selectedHost)?.name) || selectedHost;
   const online = hb.online !== false;
 
   renderTabs(hosts);
-  document.title = `Battery Monitor — ${hostLabel}`;
+  document.title = `Energy Meter — ${hostLabel}`;
 
   document.getElementById('host').textContent = hostLabel;
   document.getElementById('status-badge').innerHTML = !online
     ? '<span class="pill err-pill">OFFLINE</span>'
-    : (t.charging ? '<span class="pill on">CHARGING</span>'
-      : (t.power_online ? '<span class="pill info">AC BYPASS</span>' : '<span class="pill off">ON BATTERY</span>'));
+    : (!hasBattery
+      ? '<span class="pill info">DESKTOP AC</span>'
+      : (t.charging ? '<span class="pill on">CHARGING</span>'
+        : (t.power_online ? '<span class="pill info">AC BYPASS</span>' : '<span class="pill off">ON BATTERY</span>')));
+
+  // Toggle battery-only vs desktop cards cleanly
+  ['card-batt-pct', 'card-batt-health', 'card-batt-volt', 'card-batt-chart', 'batt-bottom-row', 'card-hp-table'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = hasBattery ? '' : 'none';
+  });
+  const showWall = !hasBattery || t.wall_power_w != null;
+  const showGpu = !hasBattery || t.gpu_power_w != null;
+  document.getElementById('card-wall-pwr').style.display = showWall ? '' : 'none';
+  document.getElementById('card-gpu').style.display = showGpu ? '' : 'none';
 
   document.getElementById('mode-pill').style.display = monitorOnly ? 'inline-block' : 'none';
-  document.getElementById('plug-buttons').style.display = monitorOnly ? 'none' : 'flex';
-  document.getElementById('plug-controls-card').style.display = monitorOnly ? 'none' : 'block';
+  document.getElementById('plug-buttons').style.display = (monitorOnly || !hasBattery) ? 'none' : 'flex';
+  document.getElementById('plug-controls-card').style.display = (monitorOnly || !hasBattery) ? 'none' : 'block';
 
-  if (monitorOnly) {
+  const en = m.energy || {};
+  const en24 = m.energy_24h || {};
+
+  if (!hasBattery) {
+    document.getElementById('subtitle').innerHTML = [
+      `<span class="stat-chip"><b>${en.direct_wall_measured ? 'UPS Direct' : 'Est. Wall'}</b> power source</span>`,
+      `<span class="stat-chip"><b>${en24.wall_kwh != null ? en24.wall_kwh.toFixed(3) + ' kWh' : '--'}</b> (24h)</span>`,
+      `<span class="stat-chip"><b>${en.proj_month_cost_usd != null ? '$' + en.proj_month_cost_usd.toFixed(2) + '/mo' : '--'}</b> LADWP T${en.tier || 2}</span>`,
+      `<span class="stat-chip"><b>${m.samples_total}</b> samples (${m.span_days}d)</span>`
+    ].join('');
+  } else if (monitorOnly) {
     document.getElementById('subtitle').innerHTML = [
       `<span class="stat-chip"><b>${m.ac_pct_24h ?? '--'}%</b> AC (24h)${tipHtml('<b>AC Online (24h):</b> Percentage of samples in the last 24 hours where this laptop was running on wall power.')}</span>`,
       `<span class="stat-chip"><b>${m.efc_24h ?? 0}</b> EFC (24h)${tipHtml('<b>EFC (24h):</b> Equivalent Full Cycles discharged in the last 24 hours. Near 0.0 when plugged in 24/7.')}</span>`,
@@ -893,6 +946,24 @@ async function refresh() {
       `<span class="stat-chip"><b>${m.efc_24h ?? 0}</b> EFC (24h)</span>`,
       `<span class="stat-chip"><b>${m.workload_override_pct_24h}%</b> CPU override</span>`
     ].join('');
+  }
+
+  if (showWall) {
+    const estWallNow = t.wall_power_w != null
+      ? t.wall_power_w
+      : ((t.pkg_power_w != null || t.gpu_power_w != null)
+        ? ((t.pkg_power_w || 0) + (t.gpu_power_w || 0) + (en.base_system_watts || 35)) / (en.adapter_efficiency || 0.88)
+        : null);
+    document.getElementById('k-wall').textContent = estWallNow != null ? `${estWallNow.toFixed(1)} W` : '--';
+    document.getElementById('k-wall-sub').textContent = t.wall_power_w != null
+      ? `UPS Direct · 24h avg ${m.wall_power_avg_w_24h ?? '--'} W · max ${m.wall_power_max_w_24h ?? '--'} W`
+      : `Est. Wall (CPU+GPU+PSU) · avg ${en.avg_wall_w ?? '--'} W`;
+  }
+  if (showGpu) {
+    document.getElementById('k-gpu').textContent = t.gpu_power_w != null ? `${t.gpu_power_w.toFixed(1)} W` : '--';
+    document.getElementById('k-gpu-sub').textContent = t.gpu_temp_c != null
+      ? `${t.gpu_temp_c.toFixed(0)}°C · ${t.gpu_util_pct ?? '--'}% load · 24h max ${m.gpu_power_max_w_24h ?? '--'} W`
+      : 'Waiting for desktop agent (nvidia-smi)...';
   }
 
   document.getElementById('k-pct').textContent = t.effective_pct != null ? `${t.effective_pct.toFixed(1)}%` : '--';
@@ -922,14 +993,12 @@ async function refresh() {
   document.getElementById('k-temp').textContent = t.temp_c != null ? `${t.temp_c.toFixed(1)} °C` : '--';
   document.getElementById('k-temp-sub').textContent = `24h avg ${m.temp_avg_c_24h ?? '--'}° · max ${m.temp_max_c_24h ?? '--'}° · CPU ${hb.cpu_pct ?? '?'}% · RAM ${t.mem_used_pct ?? '--'}%`;
 
-  const en = m.energy || {};
-  const en24 = m.energy_24h || {};
   document.getElementById('k-cost').textContent = en.proj_month_cost_usd != null ? `$${en.proj_month_cost_usd.toFixed(2)}/mo` : '--';
   document.getElementById('k-cost-sub').textContent = en.wall_kwh != null
     ? `Total ${en.wall_kwh.toFixed(3)} kWh ($${en.cost_usd.toFixed(2)}) · 24h ${en24.wall_kwh != null ? en24.wall_kwh.toFixed(3) : '0.000'} kWh · ${en.utility || 'LADWP'} T${en.tier || 2}`
     : 'Collecting power samples...';
 
-  renderChart(m.chart, m.band, monitorOnly);
+  if (hasBattery) renderChart(m.chart, m.band, monitorOnly);
   renderSysChart(m.chart);
 
   if (!monitorOnly && !bandLoaded) {
@@ -1012,11 +1081,18 @@ def _build_fleet_summary(cfg: dict[str, Any], local_hb_path: Path) -> list[dict[
         rid = str(rc.get("id") or rc.get("ssh_alias") or "remote")
         rhb = _read_heartbeat(host_heartbeat_path(rid))
         rm = compute_metrics(cfg, max_chart_points=10, host_id=rid)
+        is_push = str(rc.get("mode", "ssh")).lower() == "push"
+        if is_push:
+            ts = float(rhb.get("timestamp") or 0.0)
+            is_online = ts > 0 and (time.time() - ts) <= 120.0
+        else:
+            is_online = bool(rhb.get("online", False))
         hosts.append(
             {
                 "id": rid,
                 "name": rhb.get("host") or rc.get("name") or rid,
-                "online": rhb.get("online", False),
+                "online": is_online,
+                "has_battery": rm.get("has_battery", True),
                 "telemetry": rhb.get("telemetry"),
                 "health_pct": rm.get("health_pct"),
                 "efc_24h": rm.get("efc_24h"),
@@ -1158,6 +1234,11 @@ def start_dashboard_server(
                 if path == "/api/calibrate/cancel":
                     save_calibration_state(None)
                     self._send_json(200, {"message": "Calibration cancelled — returning to auto mode"})
+                    return
+                if path == "/api/ingest":
+                    host_id = str(body.get("host_id") or "").strip()
+                    hb = record_pushed_sample(host_id, body)
+                    self._send_json(200, {"message": "ingested", "host_id": hb["host_id"]})
                     return
                 if path == "/api/hp-check":
                     host_id = body.get("host_id") or "local"

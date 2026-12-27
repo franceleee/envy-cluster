@@ -41,6 +41,10 @@ HISTORY_FIELDS = [
     "pkg_power_w",
     "temp_c",
     "mem_used_pct",
+    "gpu_power_w",
+    "gpu_temp_c",
+    "gpu_util_pct",
+    "wall_power_w",
 ]
 
 
@@ -333,14 +337,31 @@ def _shallow_wear_factor(low_pct: float, high_pct: float) -> float:
     return round(min(1.5, dod_factor * voltage_factor), 2)
 
 
+def _remote_cfg_for_host(cfg: dict[str, Any], host_id: Optional[str]) -> dict[str, Any]:
+    hid = _normalize_host_id(host_id)
+    if hid is None:
+        return {}
+    for item in cfg.get("remote_hosts", []) or []:
+        if _normalize_host_id(item.get("id") or item.get("ssh_alias")) == hid:
+            return item
+    return {}
+
+
 def _baseline_for_host(cfg: dict[str, Any], host_id: Optional[str]) -> dict[str, Any]:
     hid = _normalize_host_id(host_id)
     if hid is None:
         return cfg.get("baseline", {}) or {}
-    for item in cfg.get("remote_hosts", []) or []:
-        if _normalize_host_id(item.get("id") or item.get("ssh_alias")) == hid:
-            return item.get("baseline", {}) or {}
-    return {}
+    return (_remote_cfg_for_host(cfg, hid).get("baseline") or {})
+
+
+def _host_has_battery(cfg: dict[str, Any], host_id: Optional[str]) -> bool:
+    hid = _normalize_host_id(host_id)
+    if hid is None:
+        return bool(cfg.get("has_battery", True))
+    rc = _remote_cfg_for_host(cfg, hid)
+    if "has_battery" in rc:
+        return bool(rc["has_battery"])
+    return rc.get("device_type", "laptop") != "desktop"
 
 
 def compute_metrics(
@@ -412,6 +433,10 @@ def compute_metrics(
                         "pkg_power_w": _to_float(r.get("pkg_power_w")),
                         "temp_c": _to_float(r.get("temp_c")),
                         "mem_used_pct": _to_float(r.get("mem_used_pct")),
+                        "gpu_power_w": _to_float(r.get("gpu_power_w")),
+                        "gpu_temp_c": _to_float(r.get("gpu_temp_c")),
+                        "gpu_util_pct": _to_float(r.get("gpu_util_pct")),
+                        "wall_power_w": _to_float(r.get("wall_power_w")),
                     }
                 )
 
@@ -425,7 +450,10 @@ def compute_metrics(
     voltages: list[int] = []
     float_voltages: list[int] = []
     power_24h: list[float] = []
+    gpu_power_24h: list[float] = []
+    wall_power_24h: list[float] = []
     temp_24h: list[float] = []
+    gpu_temp_24h: list[float] = []
     mem_24h: list[float] = []
     energy_wh_24h = 0.0
     wl_samples = 0
@@ -452,8 +480,14 @@ def compute_metrics(
                 ac_samples_24h += 1
             if r["pkg_power_w"] is not None:
                 power_24h.append(r["pkg_power_w"])
+            if r["gpu_power_w"] is not None:
+                gpu_power_24h.append(r["gpu_power_w"])
+            if r["wall_power_w"] is not None:
+                wall_power_24h.append(r["wall_power_w"])
             if r["temp_c"] is not None:
                 temp_24h.append(r["temp_c"])
+            if r["gpu_temp_c"] is not None:
+                gpu_temp_24h.append(r["gpu_temp_c"])
             if r["mem_used_pct"] is not None:
                 mem_24h.append(r["mem_used_pct"])
 
@@ -578,6 +612,7 @@ def compute_metrics(
 
     return {
         "host_id": hid or "local",
+        "has_battery": _host_has_battery(cfg, hid),
         "monitor_only": monitor_only,
         "samples_total": len(rows),
         "span_days": round(span_days, 2),
@@ -603,10 +638,16 @@ def compute_metrics(
         "ac_pct_24h": round((ac_samples_24h / total_samples_24h) * 100.0, 1) if total_samples_24h else None,
         "power_avg_w_24h": round(sum(power_24h) / len(power_24h), 1) if power_24h else None,
         "power_max_w_24h": round(max(power_24h), 1) if power_24h else None,
+        "gpu_power_avg_w_24h": round(sum(gpu_power_24h) / len(gpu_power_24h), 1) if gpu_power_24h else None,
+        "gpu_power_max_w_24h": round(max(gpu_power_24h), 1) if gpu_power_24h else None,
+        "wall_power_avg_w_24h": round(sum(wall_power_24h) / len(wall_power_24h), 1) if wall_power_24h else None,
+        "wall_power_max_w_24h": round(max(wall_power_24h), 1) if wall_power_24h else None,
         "energy_wh_24h": round(energy_wh_24h, 1) if power_24h else None,
         "temp_avg_c_24h": round(sum(temp_24h) / len(temp_24h), 1) if temp_24h else None,
         "temp_max_c_24h": round(max(temp_24h), 1) if temp_24h else None,
         "temp_min_c_24h": round(min(temp_24h), 1) if temp_24h else None,
+        "gpu_temp_avg_c_24h": round(sum(gpu_temp_24h) / len(gpu_temp_24h), 1) if gpu_temp_24h else None,
+        "gpu_temp_max_c_24h": round(max(gpu_temp_24h), 1) if gpu_temp_24h else None,
         "mem_avg_pct_24h": round(sum(mem_24h) / len(mem_24h), 1) if mem_24h else None,
         "energy": compute_energy_cost(cfg, host_id=hid, range_key="all", include_points=False),
         "energy_24h": compute_energy_cost(cfg, host_id=hid, range_key="24h", include_points=False),
@@ -637,7 +678,10 @@ def compute_metrics(
                 "ac": r["ac"],
                 "plug": r["plug"],
                 "w": r["pkg_power_w"],
+                "gpu_w": r["gpu_power_w"],
+                "wall_w": r["wall_power_w"],
                 "temp": r["temp_c"],
+                "gpu_temp": r["gpu_temp_c"],
                 "mem": r["mem_used_pct"],
             }
             for r in chart_rows
@@ -649,8 +693,11 @@ METRIC_SPECS: dict[str, dict[str, Any]] = {
     "pct": {"label": "Battery Charge", "column": "real_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#58a6ff"},
     "full_mwh": {"label": "Pack Full Capacity", "column": "full_charge_mwh", "unit": "mWh", "scale": 1.0, "decimals": 0, "color": "#3fb950"},
     "voltage_v": {"label": "Pack Voltage", "column": "voltage_mv", "unit": "V", "scale": 0.001, "decimals": 3, "color": "#d29922"},
-    "pkg_power_w": {"label": "Package Power", "column": "pkg_power_w", "unit": "W", "scale": 1.0, "decimals": 1, "color": "#bc8cff"},
+    "wall_power_w": {"label": "Wall Power (UPS)", "column": "wall_power_w", "unit": "W", "scale": 1.0, "decimals": 1, "color": "#3fb950"},
+    "pkg_power_w": {"label": "CPU Package Power", "column": "pkg_power_w", "unit": "W", "scale": 1.0, "decimals": 1, "color": "#bc8cff"},
+    "gpu_power_w": {"label": "GPU Power", "column": "gpu_power_w", "unit": "W", "scale": 1.0, "decimals": 1, "color": "#f0883e"},
     "temp_c": {"label": "System Temperature", "column": "temp_c", "unit": "°C", "scale": 1.0, "decimals": 1, "color": "#f85149"},
+    "gpu_temp_c": {"label": "GPU Temperature", "column": "gpu_temp_c", "unit": "°C", "scale": 1.0, "decimals": 1, "color": "#ff7b72"},
     "cpu_pct": {"label": "CPU Load", "column": "cpu_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#79c0ff"},
     "mem_used_pct": {"label": "RAM Usage", "column": "mem_used_pct", "unit": "%", "scale": 1.0, "decimals": 1, "color": "#56d364"},
 }
@@ -850,32 +897,42 @@ def compute_energy_cost(
     include_points: bool = True,
     max_points: int = 400,
 ) -> dict[str, Any]:
-    """Integrate actual recorded package + estimated wall energy (Wh/kWh) and LADWP R-1A seasonal cost."""
+    """Integrate actual recorded package/GPU/UPS wall energy (Wh/kWh) and LADWP R-1A seasonal cost."""
     ec = {**DEFAULT_ELECTRICITY_CFG, **(cfg.get("electricity") or {})}
+    hid = _normalize_host_id(host_id)
+    rc = _remote_cfg_for_host(cfg, hid)
     tier = int(tier_override if tier_override in (1, 2, 3) else ec.get("marginal_tier", 2))
     tier = max(1, min(3, tier))
-    base_w = float(ec.get("base_system_watts", 6.0))
-    eff = max(0.5, min(1.0, float(ec.get("adapter_efficiency", 0.85))))
+    base_w = float(rc.get("base_system_watts", ec.get("base_system_watts", 6.0)))
+    eff = max(0.5, min(1.0, float(rc.get("adapter_efficiency", ec.get("adapter_efficiency", 0.85)))))
 
-    hid = _normalize_host_id(host_id)
     now = time.time()
     window_s = _RANGE_SECONDS.get(range_key, None)
     cutoff = (now - window_s) if window_s is not None else None
 
     hist_path = host_history_path(hid)
-    raw_rows: list[tuple[float, str, float]] = []
+    # tuple: (ts, iso, pkg_w, gpu_w, direct_wall_w)
+    raw_rows: list[tuple[float, str, Optional[float], Optional[float], Optional[float]]] = []
     if hist_path.exists():
         with hist_path.open("r", encoding="utf-8", errors="ignore") as f:
             for r in csv.DictReader(f):
                 ts = _to_float(r.get("timestamp"))
                 pw = _to_float(r.get("pkg_power_w"))
-                if ts is None or pw is None:
+                gw = _to_float(r.get("gpu_power_w"))
+                ww = _to_float(r.get("wall_power_w"))
+                if ts is None or (pw is None and gw is None and ww is None):
                     continue
                 if cutoff is not None and ts < cutoff:
                     continue
-                raw_rows.append((ts, r.get("iso_time", ""), pw))
+                raw_rows.append((ts, r.get("iso_time", ""), pw, gw, ww))
+
+    def _calc_wall(pw: Optional[float], gw: Optional[float], ww: Optional[float]) -> tuple[float, bool]:
+        if ww is not None and ww > 0:
+            return ww, True
+        return ((pw or 0.0) + (gw or 0.0) + base_w) / eff, False
 
     pkg_wh = 0.0
+    gpu_wh = 0.0
     wall_wh = 0.0
     cost_usd = 0.0
     high_kwh = 0.0
@@ -883,27 +940,36 @@ def compute_energy_cost(
     high_cost = 0.0
     low_cost = 0.0
     monitored_s = 0.0
+    direct_wall_samples = 0
     cum_points: list[dict[str, Any]] = []
 
     if raw_rows:
-        t0, iso0, pw0 = raw_rows[0]
+        t0, iso0, pw0, gw0, ww0 = raw_rows[0]
+        w0, is_dir0 = _calc_wall(pw0, gw0, ww0)
+        if is_dir0:
+            direct_wall_samples += 1
         if include_points:
-            cum_points.append({"ts": t0, "iso": iso0, "kwh": 0.0, "cost": 0.0, "wall_w": round((pw0 + base_w) / eff, 1)})
+            cum_points.append({"ts": t0, "iso": iso0, "kwh": 0.0, "cost": 0.0, "wall_w": round(w0, 1)})
         for i in range(1, len(raw_rows)):
-            t_prev, _, pw_prev = raw_rows[i - 1]
-            t_cur, iso_cur, pw_cur = raw_rows[i]
+            t_prev, _, pw_prev, gw_prev, ww_prev = raw_rows[i - 1]
+            t_cur, iso_cur, pw_cur, gw_cur, ww_cur = raw_rows[i]
+            w_prev, _ = _calc_wall(pw_prev, gw_prev, ww_prev)
+            w_cur, is_dir_cur = _calc_wall(pw_cur, gw_cur, ww_cur)
+            if is_dir_cur:
+                direct_wall_samples += 1
             dt_s = t_cur - t_prev
             if 0 < dt_s < 600:
                 dt_h = dt_s / 3600.0
-                avg_pkg_w = (pw_prev + pw_cur) / 2.0
-                avg_wall_w = (avg_pkg_w + base_w) / eff
-                d_pkg_wh = avg_pkg_w * dt_h
+                avg_pkg_w = ((pw_prev or 0.0) + (pw_cur or 0.0)) / 2.0
+                avg_gpu_w = ((gw_prev or 0.0) + (gw_cur or 0.0)) / 2.0
+                avg_wall_w = (w_prev + w_cur) / 2.0
                 d_wall_wh = avg_wall_w * dt_h
                 d_wall_kwh = d_wall_wh / 1000.0
                 eff_rate, season, _ = ladwp_rate_for_timestamp(t_cur, ec, tier_override=tier)
                 d_cost = d_wall_kwh * eff_rate
 
-                pkg_wh += d_pkg_wh
+                pkg_wh += avg_pkg_w * dt_h
+                gpu_wh += avg_gpu_w * dt_h
                 wall_wh += d_wall_wh
                 cost_usd += d_cost
                 monitored_s += dt_s
@@ -920,16 +986,16 @@ def compute_energy_cost(
                         "iso": iso_cur,
                         "kwh": round(wall_wh / 1000.0, 4),
                         "cost": round(cost_usd, 4),
-                        "wall_w": round((pw_cur + base_w) / eff, 1),
+                        "wall_w": round(w_cur, 1),
                     }
                 )
 
     monitored_h = monitored_s / 3600.0
     avg_pkg_w = (pkg_wh / monitored_h) if monitored_h > 0 else None
+    avg_gpu_w = (gpu_wh / monitored_h) if (monitored_h > 0 and gpu_wh > 0) else None
     avg_wall_w = (wall_wh / monitored_h) if monitored_h > 0 else None
     cur_rate, cur_season, cur_base_rate = ladwp_rate_for_timestamp(now, ec, tier_override=tier)
 
-    # Project monthly (730 h) from actual average wall draw at current seasonal rate
     proj_month_kwh = round((avg_wall_w * 730.0) / 1000.0, 2) if avg_wall_w is not None else None
     proj_month_cost = round(proj_month_kwh * cur_rate, 2) if proj_month_kwh is not None else None
 
@@ -949,13 +1015,16 @@ def compute_energy_cost(
         "current_rate_effective": cur_rate,
         "base_system_watts": base_w,
         "adapter_efficiency": eff,
+        "direct_wall_measured": direct_wall_samples > 0,
         "samples": len(raw_rows),
         "monitored_hours": round(monitored_h, 2),
         "pkg_wh": round(pkg_wh, 1),
+        "gpu_wh": round(gpu_wh, 1),
         "wall_wh": round(wall_wh, 1),
         "wall_kwh": round(wall_wh / 1000.0, 4),
         "cost_usd": round(cost_usd, 4),
         "avg_pkg_w": round(avg_pkg_w, 1) if avg_pkg_w is not None else None,
+        "avg_gpu_w": round(avg_gpu_w, 1) if avg_gpu_w is not None else None,
         "avg_wall_w": round(avg_wall_w, 1) if avg_wall_w is not None else None,
         "proj_month_kwh": proj_month_kwh,
         "proj_month_cost_usd": proj_month_cost,
@@ -969,6 +1038,76 @@ def compute_energy_cost(
     if include_points:
         out["points"] = cum_points
     return out
+
+
+_LAST_PUSH_HISTORY_TS: dict[str, float] = {}
+
+
+def record_pushed_sample(host_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Ingest a live telemetry push from a LAN desktop/PC (e.g. Franz-Desktop)."""
+    hid = _normalize_host_id(host_id)
+    if not hid:
+        raise ValueError("host_id is required for pushed telemetry")
+    now = time.time()
+    telem = payload.get("telemetry") or {}
+    host_name = str(payload.get("host") or hid)
+    cpu_pct = _to_float(payload.get("cpu_pct"))
+    has_battery = bool(telem.get("has_battery", False))
+
+    hb = {
+        "timestamp": now,
+        "host_id": hid,
+        "host": host_name,
+        "monitor_only": True,
+        "has_battery": has_battery,
+        "online": True,
+        "error": None,
+        "plug_name": None,
+        "plug_is_on": None,
+        "cpu_pct": cpu_pct,
+        "workload_override": False,
+        "decision": {"action": "HOLD", "reason": "pushed_agent", "emergency": False},
+        "telemetry": telem,
+    }
+    hb_path = host_heartbeat_path(hid)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = hb_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+    tmp.replace(hb_path)
+
+    last_ts = _LAST_PUSH_HISTORY_TS.get(hid, 0.0)
+    if (now - last_ts) >= 55.0:
+        append_history(
+            {
+                "timestamp": round(now, 1),
+                "iso_time": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                "real_pct": telem.get("effective_pct") if telem.get("effective_pct") is not None else "",
+                "os_pct": telem.get("os_pct") if telem.get("os_pct") is not None else "",
+                "remaining_mwh": telem.get("remaining_mwh") if telem.get("remaining_mwh") is not None else "",
+                "full_charge_mwh": telem.get("full_charge_mwh") if telem.get("full_charge_mwh") is not None else "",
+                "voltage_mv": telem.get("voltage_mv") if telem.get("voltage_mv") is not None else "",
+                "ac_online": True if not has_battery else telem.get("power_online", True),
+                "charging": False if not has_battery else telem.get("charging", False),
+                "charge_rate_mw": telem.get("charge_rate_mw") if telem.get("charge_rate_mw") is not None else "",
+                "discharge_rate_mw": telem.get("discharge_rate_mw") if telem.get("discharge_rate_mw") is not None else "",
+                "cpu_pct": cpu_pct if cpu_pct is not None else "",
+                "plug_is_on": "",
+                "workload_override": False,
+                "mode": "push",
+                "action": "HOLD",
+                "reason": "pushed_agent",
+                "pkg_power_w": telem.get("pkg_power_w") if telem.get("pkg_power_w") is not None else "",
+                "temp_c": telem.get("temp_c") if telem.get("temp_c") is not None else "",
+                "mem_used_pct": telem.get("mem_used_pct") if telem.get("mem_used_pct") is not None else "",
+                "gpu_power_w": telem.get("gpu_power_w") if telem.get("gpu_power_w") is not None else "",
+                "gpu_temp_c": telem.get("gpu_temp_c") if telem.get("gpu_temp_c") is not None else "",
+                "gpu_util_pct": telem.get("gpu_util_pct") if telem.get("gpu_util_pct") is not None else "",
+                "wall_power_w": telem.get("wall_power_w") if telem.get("wall_power_w") is not None else "",
+            },
+            host_id=hid,
+        )
+        _LAST_PUSH_HISTORY_TS[hid] = now
+    return hb
 
 
 def compute_cluster_energy_cost(

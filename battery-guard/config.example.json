@@ -11,6 +11,15 @@
         "design_capacity_mwh": 51000,
         "rated_cycles": 1000
       }
+    },
+    {
+      "id": "desktop",
+      "name": "Franz-Desktop",
+      "mode": "push",
+      "device_type": "desktop",
+      "has_battery": false,
+      "base_system_watts": 35.0,
+      "adapter_efficiency": 0.88
     }
   ],
   "plug": {

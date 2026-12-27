@@ -460,6 +460,8 @@ def run_controller(cfg_path: Path, cfg: dict[str, Any], once: bool = False, dry_
     stop_event = threading.Event()
     if not once:
         for rc in cfg.get("remote_hosts", []) or []:
+            if str(rc.get("mode", "ssh")).lower() == "push" or not rc.get("ssh_alias"):
+                continue
             t = threading.Thread(
                 target=_remote_monitor_loop,
                 args=(rc, stop_event),

@@ -31,6 +31,11 @@ class BatteryTelemetry:
     pkg_power_w: Optional[float] = None
     temp_c: Optional[float] = None
     mem_used_pct: Optional[float] = None
+    has_battery: bool = True
+    gpu_power_w: Optional[float] = None
+    gpu_temp_c: Optional[float] = None
+    gpu_util_pct: Optional[float] = None
+    wall_power_w: Optional[float] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -142,6 +147,29 @@ def parse_wmi_payload(payload: dict, now: Optional[float] = None) -> BatteryTele
         except (TypeError, ValueError):
             pass
 
+    def _opt_float(key: str, lo: float = 0.0, hi: float = 5000.0) -> Optional[float]:
+        raw = payload.get(key)
+        if raw is None or raw == "":
+            return None
+        try:
+            v = float(raw)
+            if lo <= v <= hi:
+                return round(v, 1)
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    gpu_power_w = _opt_float("GpuPowerW", 0.0, 2000.0)
+    gpu_temp_c = _opt_float("GpuTempC", 0.0, 130.0)
+    gpu_util_pct = _opt_float("GpuUtilPct", 0.0, 100.0)
+    wall_power_w = _opt_float("WallPowerW", 0.0, 5000.0)
+
+    has_battery_raw = payload.get("HasBattery")
+    if has_battery_raw is not None:
+        has_battery = bool(has_battery_raw)
+    else:
+        has_battery = (rem is not None) or (full is not None) or (os_pct is not None)
+
     return BatteryTelemetry(
         timestamp=ts,
         remaining_mwh=rem,
@@ -151,16 +179,21 @@ def parse_wmi_payload(payload: dict, now: Optional[float] = None) -> BatteryTele
         os_pct=os_pct,
         effective_pct=effective_pct,
         voltage_mv=voltage,
-        power_online=bool(power_online) if power_online is not None else None,
-        charging=bool(payload["Charging"]) if payload.get("Charging") is not None else None,
-        discharging=bool(payload["Discharging"]) if payload.get("Discharging") is not None else None,
+        power_online=bool(power_online) if power_online is not None else (True if not has_battery else None),
+        charging=bool(payload["Charging"]) if payload.get("Charging") is not None else (False if not has_battery else None),
+        discharging=bool(payload["Discharging"]) if payload.get("Discharging") is not None else (False if not has_battery else None),
         charge_rate_mw=_clean_rate(payload.get("ChargeRate")),
         discharge_rate_mw=_clean_rate(payload.get("DischargeRate")),
         health_pct=health_pct,
-        source=source,
+        source=source if has_battery else "desktop_sensors",
         pkg_power_w=pkg_power_w,
         temp_c=temp_c,
         mem_used_pct=mem_used_pct,
+        has_battery=has_battery,
+        gpu_power_w=gpu_power_w,
+        gpu_temp_c=gpu_temp_c,
+        gpu_util_pct=gpu_util_pct,
+        wall_power_w=wall_power_w,
     )
 
 
