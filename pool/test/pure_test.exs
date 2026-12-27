@@ -220,6 +220,18 @@ defmodule Pool.PureTest do
     end
   end
 
+  # A hidden desktop hides the window, not the sound.
+  test "no game test plays through the speakers" do
+    lines =
+      for path <- Path.wildcard("tasks/*.{json,ps1}"),
+          line <- path |> File.read!() |> String.split("\n"),
+          line =~ "res://tests/",
+          do: line
+
+    assert length(lines) == 2
+    for line <- lines, do: assert(line =~ ~r/--audio-driver"?,? "?Dummy/)
+  end
+
   test "a PC can have its own programs and environment" do
     json = %{
       "pool" => %{"web_port" => 1, "tools" => %{"x" => "all", "y" => "all"}},

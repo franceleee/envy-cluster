@@ -73,7 +73,7 @@ $known = "$Files\godot_demo\.godot\global_script_class_cache.cfg"
 $names = @(Get-ChildItem "$Files\godot_demo" -Recurse -Filter *.gd | Select-String '^class_name\s+(\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
 $has = if (Test-Path $known) { [IO.File]::ReadAllText($known) } else { "" }
 if (-not (Test-Path "$Files\godot_demo\.godot\extension_list.cfg") -or ($names | Where-Object { $has -notmatch "&`"$_`"" })) {
-    & $Godot --headless --path "$Files\godot_demo" --import 2>&1 | Out-Null
+    & $Godot --headless --audio-driver Dummy --path "$Files\godot_demo" --import 2>&1 | Out-Null
     Write-Time "Godot looked for new scripts"
 }
 Write-Time "done"

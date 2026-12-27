@@ -21,8 +21,10 @@ Get-ChildItem $Files.Replace("/", "\") -File | Copy-Item -Destination $own
 # The demo wants a file for its picture, the films which part to do, the others a folder.
 $runs = switch ($Check) { "verify_demo" { "$Out\demo.png" } "verify_films" { "films", "scenes" } default { $Out } }
 $said = @(); $code = 0; $ends = 0
+# Without sound (Dummy): a hidden desktop hides the window, but the game still played through the speakers. When a PC is
+# switched off, its checks go on to the next one, and the noise went with them (Franz, 2026-12-26).
 foreach ($to in @($runs)) {
-    $one = @(& $Godot --path "$own\godot_demo" --script "res://tests/$Check.gd" -- $to 2>&1 | ForEach-Object { "$_" })
+    $one = @(& $Godot --audio-driver Dummy --path "$own\godot_demo" --script "res://tests/$Check.gd" -- $to 2>&1 | ForEach-Object { "$_" })
     if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
     if ($one -match $ending) { $ends++ }
     $said += $one

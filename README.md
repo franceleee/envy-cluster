@@ -112,7 +112,7 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 **How it works**
 - `pool/lib` is one Elixir program, the same on every PC. `queue.ex` is the list of work and who hands it out, `merge.ex` makes one list of two, `host.ex` guards the own PC, `link.ex` connects each pair.
 - The PCs talk through SSH tunnels with the existing keys, one per pair, from whichever side works. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
-- `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. If the pool dies, Windows ends the jobs with it.
+- `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. That does not mute them: every task that starts Godot has to say `--audio-driver Dummy`, and a test checks it. If the pool dies, Windows ends the jobs with it.
 - `usage.ex` keeps the history: per minute how much the pool and everything else used, the temperatures and the busiest other program, and every job. Each PC writes about itself in `data\usage` and copies what the others wrote, so every PC has all of it, for 400 days.
 - Logs are in `logs\pool.log`. In SSH Usage the tunnel is listed as "Envy Pool link" under automatic check-ins. The pool's work itself is not counted there.
 - `.\pool\install.ps1` on `HP-ENVY` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Release` also makes the download for other PCs. `-Uninstall` removes it. All PCs need the same version to work together.
