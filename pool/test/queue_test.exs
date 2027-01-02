@@ -73,6 +73,36 @@ defmodule Pool.QueueTest do
     assert %{status: :done, done: 8} = settled(c.q)
   end
 
+  test "a batch that somebody waited for stops when they are gone, others go on", c do
+    stop_supervised!(Queue)
+    me = self()
+    launch = fn node, spec, _, _ -> send(me, {:given, node, spec}) end
+    options = [name: :q, file: Path.join(c.dir, "other.bin"), wait: 0, unwanted_after: 700, launch: launch, host: fn _, _ -> :ok end, post: fn _, _ -> :ok end]
+    q = start_supervised!({Queue, options}, restart: :temporary)
+    send(q, :tick)
+    report(q, "a")
+    {:ok, left} = Queue.submit(order(c, ["1"]), q)
+    {:ok, other} = Queue.submit(order(c, ["2"]), q)
+    given(2)
+    status = fn id -> Enum.find(Queue.view(q).batches, &(&1.id == id)).status end
+    for _ <- 1..6, do: {Queue.wanted(left, q), Process.sleep(200)}
+    assert status.(left) == :working
+    Process.sleep(1600)
+    assert status.(left) == :cancelled
+    assert status.(other) == :working
+  end
+
+  test "projects that are alike share a folder, others do not", c do
+    File.write!(Path.join(c.dir, "tasks/o.json"), Jason.encode!(%{name: "o", files: ["**"], prune: ["target"], own: true, run: ["x"], needs: %{cores: 1, ram_mb: 100}}))
+    report(c.q, "a")
+    o = %{"type" => "o", "name" => "o", "project" => c.project, "items" => ["1"]}
+    {:ok, _} = Queue.submit(Map.put(o, "like", "github.com/x/y"), c.q)
+    {:ok, _} = Queue.submit(o, c.q)
+    names = for {_, spec} <- given(2), do: spec.own.project
+    assert "github.com/x/y" in names
+    assert Enum.any?(names, &String.contains?(&1, "project [1]"))
+  end
+
   test "a PC that drops out loses its tasks to the other, and its late answers do not count", c do
     report(c.q, "a")
     report(c.q, "b")

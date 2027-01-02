@@ -34,6 +34,15 @@ In the folder of any project:
 - `pool`: who is there and what is running. `pool cancel main-12`, `pool off worker`, `pool on worker`.
 - `pool stop`: ends it on this PC until the next sign-in or `pool start`. The others go on. `pool stop all` ends all of them.
 
+**`cargo` of an AI goes there by itself** (Franz, 2027-01-02). `bin\cargo.exe` stands before the real one in the PATH, see `pool/tasks/cargo.cs`:
+- It only acts when an AI started it (such as `CLAUDECODE`). For people, the Autobuilder and the pool itself the real cargo gets the same words and nothing else happens.
+- `cargo test`, `check` and `clippy` run in the pool, with the same words, exit code and the settings the program reads. All clones of a repository share their compiled files there.
+- `cargo build` runs on the PC itself, because its result is needed there, but below normal priority. So do tests that name a folder of this PC, need a key, or are only built (`--no-run`).
+- When no PC starts on it within a minute, or the pool is off, it runs on the PC itself below normal priority, and says why.
+- When the AI stops waiting, the pool stops the job after a minute.
+- `CARGO_HERE=1` keeps it on this PC. `pool/test/cargo/try.ps1` tries all of this with a pretended pool.
+- Programs that were open before it was installed still know the old PATH: it works in Claude after Claude was closed and opened again.
+
 For Phloem:
 - `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder, except that the pictures of the Godot checks go in `scratch`, as with `tools\check.ps1`. `-Only rust,panel` runs only those. `-MaxWait 60` gives up with exit code 75 when no PC starts on it in that time.
 - `pool build`: compiles it and puts `phloem_gdext.dll` in that folder's `target\debug`.

@@ -4,7 +4,7 @@ defmodule Pool.MixProject do
   def project do
     [
       app: :pool,
-      version: "0.4.3",
+      version: "0.5.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps(),

@@ -35,12 +35,24 @@ function Set-PoolPath([string]$Folder, [bool]$There) {
     [Environment]::SetEnvironmentVariable("ENVY_POOL", $(if ($There) { $Folder } else { $null }), "User")
 }
 
+# "cargo" for the AIs, see tasks\cargo.cs. Its folder comes first, before the real one. Not on a PC where cargo is no command.
+function Set-CargoPath([string]$Folder, [bool]$There) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    $old = [string]$key.GetValue("Path", "", "DoNotExpandEnvironmentNames")
+    $kind = if ($old) { $key.GetValueKind("Path") } else { "ExpandString" }
+    $list = @($old -split ";" | Where-Object { $_ -and $_ -ne $Folder })
+    $real = $list | Where-Object { Test-Path (Join-Path ([Environment]::ExpandEnvironmentVariables($_)) "cargo.exe") }
+    if ($There -and $real) { $list = @($Folder) + $list }
+    if (($list -join ";") -ne $old.TrimEnd(";")) { $key.SetValue("Path", ($list -join ";"), $kind) }
+    $key.Close()
+}
+
 # ---- The part that runs on each PC. $OnThisPc is the folder to install in.
 if ($OnThisPc) {
     $root = $OnThisPc
     Stop-ScheduledTask $task -ErrorAction SilentlyContinue
     # Only the pool's own programs: those that run from its folder, plus any orphaned pool SSH tunnels.
-    Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) -and -not $_.Path.StartsWith("$root\bin\", [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '127\.0\.0\.1:4770\d:127\.0\.0\.1:4770\d' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 800
     if ($Uninstall) {
@@ -48,6 +60,8 @@ if ($OnThisPc) {
         foreach ($d in "app", "tasks", "logs", "data\blobs", "data\work", "data\run", "data\cache", "data\results", "data\out") { if (Test-Path "$root\$d") { Remove-Item "$root\$d" -Recurse -Force } }
         Get-ChildItem $root -File | Remove-Item -Force
         if (Test-Path $desk) { Remove-Item $desk }
+        Set-CargoPath "$root\bin" $false
+        if (Test-Path "$root\bin") { Remove-Item "$root\bin" -Recurse -Force }
         Set-PoolPath $root $false
         Write-Output "${env:COMPUTERNAME}: Envy Pool is removed"
         return
@@ -62,6 +76,13 @@ if ($OnThisPc) {
         & $csc /nologo /optimize /platform:x64 "/target:$($b[0])" "/out:$root\$($b[1])" /r:System.Drawing.dll "/win32icon:$root\envy-pool.ico" "$root\pool-helper.cs"
         if ($LASTEXITCODE -ne 0) { throw "Could not build $($b[1])" }
     }
+    # An AI may be using the old one right now. A program that runs can be renamed, not replaced.
+    New-Item -ItemType Directory "$root\bin" -Force | Out-Null
+    Get-ChildItem "$root\bin\cargo-old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path "$root\bin\cargo.exe") { Rename-Item "$root\bin\cargo.exe" "cargo-old-$([DateTime]::Now.Ticks).exe" }
+    & $csc /nologo /optimize "/out:$root\bin\cargo.exe" "$root\tasks\cargo.cs"
+    if ($LASTEXITCODE -ne 0) { throw "Could not build cargo.exe" }
+    Set-CargoPath "$root\bin" $true
     # Only this account may read the shared secret.
     Protect-Folder "$root\data"
     # The new scripts may prepare in another way.

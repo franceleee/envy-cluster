@@ -16,7 +16,7 @@
 #   pool invite desktop  makes the invitation a new PC needs to join
 
 param(
-    [Parameter(Position = 0)][ValidateSet("status", "run", "shots", "check", "build", "open", "cancel", "on", "off", "start", "stop", "invite")][string]$Command = "status",
+    [Parameter(Position = 0)][ValidateSet("status", "run", "shots", "check", "build", "cargo", "open", "cancel", "on", "off", "start", "stop", "invite")][string]$Command = "status",
     [Parameter(Position = 1)][string]$Target,
     [string]$Name,
     [int]$Cell = 480,
@@ -73,11 +73,12 @@ function Find-Phloem([string]$From) {
 }
 
 # Waits for batches to end, and returns them.
-function Wait-Batch([string[]]$Ids, [string]$Title) {
+# With -Wanted the pool stops the batch when this script is stopped.
+function Wait-Batch([string[]]$Ids, [string]$Title, [switch]$Wanted) {
     $since = Get-Date; $told = $false
     do {
         Start-Sleep -Milliseconds 500
-        $s = Invoke-Pool GET state
+        $s = Invoke-Pool GET $(if ($Wanted) { "state?wanted=$Ids" } else { "state" })
         $b = @($s.batches | Where-Object { $_.id -in $Ids })
         # Waiting: no PC works on any of it. Also when PCs gave it back because they miss the program.
         $open = @($b.tasks | Where-Object { $_.status -notin "done", "failed", "cancelled" })
@@ -153,6 +154,25 @@ switch ($Command) {
             $code = if ("$($b.tasks.error)" -match 'exit code (\d+)') { [int]$Matches[1] } else { 1 }
             exit $code
         }
+    }
+    # From tasks\cargo.cs, which is "cargo" for the AIs. 75: the pool could not do it, so it has to run here.
+    "cargo" {
+        $MaxWait = 60
+        try {
+            $id = (Invoke-Pool POST batches @{ type = "cargo"; name = $env:POOL_CARGO_NAME; project = $env:POOL_CARGO_ROOT; like = $env:POOL_CARGO_LIKE; items = @($env:POOL_CARGO_NAME); params = @{ cargo = $env:POOL_CARGO } }).id
+            $b = Wait-Batch $id $env:POOL_CARGO_NAME -Wanted
+        } catch { [Console]::Error.WriteLine("[Envy Pool: $_]"); exit 75 }
+        $x = $b.tasks[0]; $file = "$($x.log)\output.txt"
+        for ($i = 0; $x.log -and -not (Test-Path $file) -and $i -lt 40; $i++) { Start-Sleep -Milliseconds 250 }
+        $text = if ($x.log -and (Test-Path $file)) { [IO.File]::ReadAllText($file) } else { "" }
+        $code = if ($b.status -eq "done") { 0 } elseif ("$($x.error)" -match '^exit code (\d+)') { [int]$Matches[1] } else { 75 }
+        # It needs something outside of its folder, and that is only here.
+        if ($code -and $text -match '(?m)^error: failed to (load|read|get|parse) [^\n]*(\r?\n[^\n]*){0,12}(os error [23]\)|failed to read)') { $code = 75 }
+        if ($code -eq 75) { [Console]::Error.WriteLine("[Envy Pool: $(if ($x.error) { $x.error } else { $b.status })]"); exit 75 }
+        [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+        [Console]::Out.Write($text)
+        [Console]::Error.WriteLine("[Envy Pool: ran on $($x.node), $($b.ended - $b.made) seconds. With CARGO_HERE=1 it runs on this PC.]")
+        exit $code
     }
     "start"  { "The pool is running: $url" }
     "open"   { Start-Process $url }

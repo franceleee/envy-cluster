@@ -1,0 +1,13 @@
+{
+  "name": "cargo",
+  "about": "Tests and checks of any Rust program, handed in by the cargo in bin. The copy keeps what was compiled.",
+  "params": { "cargo": null },
+  "files": ["**"],
+  "prune": [".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".godot", ".gradle", "_build", "deps", "scratch"],
+  "own": true,
+  "tries": 1,
+  "run": ["{tool:powershell}", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/cargo.ps1", "-Cargo", "{tool:cargo}", "-Files", "{files}"],
+  "env": { "POOL_CARGO": "{cargo}", "CARGO_BUILD_JOBS": "{threads}" },
+  "needs": { "cores": 4, "ram_mb": 3000 },
+  "timeout_s": 1800
+}

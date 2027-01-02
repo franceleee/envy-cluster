@@ -22,6 +22,8 @@ defmodule Pool.Queue do
   # What pool-helper says when it stopped a job that made sound. Another PC would make the same sound.
   @loud "stopped because it made sound"
   @keep_batches 50
+  # How long after the last word of whoever waits for a batch it is stopped.
+  @unwanted_after 60_000
   # After a start, first look who else is there: they may have gone on with this PC's work.
   @look_around 10_000
   # How long the lead may be in full use by its owner before another one takes over.
@@ -54,6 +56,9 @@ defmodule Pool.Queue do
 
   def view(server \\ __MODULE__), do: GenServer.call(server, :view)
   def cancel(id, server \\ __MODULE__), do: GenServer.call(server, {:cancel, id})
+
+  @doc "Somebody is waiting for this batch, and says so again and again. When that stops, the batch is of no use any more."
+  def wanted(id, server \\ __MODULE__), do: GenServer.cast(server, {:wanted, id})
   def take_jobs(node, yes?, server \\ __MODULE__), do: GenServer.call(server, {:take_jobs, node, yes?})
   def link(node, what), do: GenServer.cast(__MODULE__, {:link, node, what})
 
@@ -85,6 +90,8 @@ defmodule Pool.Queue do
       for {k, v} <- order["needs"] || %{}, k in ["cores", "ram_mb", "gpu", "nvidia"], is_boolean(v) or (is_integer(v) and v > 0), do: {k, v}
 
     type = Map.update!(type, "needs", &Map.merge(&1, Map.new(needs)))
+    # Projects with the same name here use the same folder, such as all clones of one repository.
+    type = if is_binary(order["like"]) and order["like"] != "", do: Map.put(type, "like", order["like"]), else: type
     if is_list(order["out"]), do: Map.put(type, "out", Enum.filter(order["out"], &is_binary/1)), else: type
   end
 
@@ -150,6 +157,9 @@ defmodule Pool.Queue do
       odd: %{},
       asked: %{},
       busy: %{},
+      # Batches that somebody waits for, and when that was last said. Only on the PC where that is.
+      wanted: %{},
+      unwanted_after: opts[:unwanted_after] || @unwanted_after,
       # How much each PC worked lately (Pool.Usage.worn).
       worn: opts[:worn] || %{},
       ticked: now(),
@@ -250,6 +260,15 @@ defmodule Pool.Queue do
     if s.nodes[node], do: order(s, {:take_jobs, node, yes?}), else: {:reply, {:error, "there is no PC #{node}"}, s}
   end
 
+  # Nobody waits for these any more: the program that did was stopped.
+  defp unwanted(s) do
+    {gone, wanted} = Enum.split_with(s.wanted, fn {_, at} -> now() - at > s.unwanted_after end)
+
+    for {id, _} <- gone, b = Enum.find(Map.values(s.batches), &(public(&1.id) == id)), b.status == :working, reduce: %{s | wanted: Map.new(wanted)} do
+      s -> s |> event("#{b.name}: stopped, because nobody waits for it any more") |> to_lead({:cancel, b.id})
+    end
+  end
+
   # What only the lead can do.
   defp order(%{lead: nil} = s, _), do: {:reply, {:error, "the PCs are just finding each other, try again in a few seconds"}, s}
   defp order(s, what), do: {:reply, :ok, s |> to_lead(what) |> settled()}
@@ -273,6 +292,8 @@ defmodule Pool.Queue do
     s = s |> whose_lead(name, report.lead) |> check_jobs(name, report)
     {:noreply, settled(s)}
   end
+
+  def handle_cast({:wanted, id}, s), do: {:noreply, put_in(s.wanted[id], now())}
 
   def handle_cast({:link, name, what}, s), do: {:noreply, %{put_in(s.nodes[name].link, what) | dirty: true}}
 
@@ -392,6 +413,7 @@ defmodule Pool.Queue do
     awake? = now() - s.ticked < 5_000
     s = if awake?, do: s, else: %{s | nodes: Map.new(s.nodes, fn {k, n} -> {k, %{n | at: n.at && now()}} end)}
     s = %{s | ticked: now()}
+    s = if awake?, do: unwanted(s), else: %{s | wanted: Map.new(s.wanted, fn {id, _} -> {id, now()} end)}
 
     # A PC that is connected but says nothing is not trusted with work.
     silent = for {name, %{report: r, at: at}} when r != nil <- s.nodes, name != s.me, now() - at > @silent_after, do: name
@@ -962,7 +984,7 @@ defmodule Pool.Queue do
       about: %{batch: b.name, type: t.type, item: t.item, home: t.home, id: public(bid), made: b.made, gpu: t.needs.gpu, why: t[:why]},
       needs: t.needs,
       prepare: b.type["prepare"],
-      own: if(own?(b), do: %{project: "#{b.home} #{b.project}", prune: b.type["prune"], out: b.type["out"] || []}),
+      own: if(own?(b), do: %{project: b.type["like"] || "#{b.home} #{b.project}", prune: b.type["prune"], out: b.type["out"] || []}),
       env: b.type["env"] || %{},
       timeout: b.type["timeout_s"] || 600,
       expect: b.type["expect"] || [],

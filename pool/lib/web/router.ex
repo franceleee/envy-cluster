@@ -21,7 +21,8 @@ end
 defmodule Pool.Web.Api do
   use Phoenix.Controller, formats: [:json]
 
-  def state(conn, _) do
+  def state(conn, params) do
+    if id = params["wanted"], do: Pool.Queue.wanted(id)
     view = Pool.Queue.view()
     nodes = Enum.map(view.nodes, &Map.update!(&1, :report, fn r -> r && Map.delete(r, :tools) end))
     json(conn, %{view | nodes: nodes})
