@@ -55,13 +55,13 @@
       "status": "online",
       "cpu": "AMD Ryzen 5 2600X (6C/12T)",
       "ram_gb": 48,
-      "gpu": "NVIDIA GTX 1080 (8 GB VRAM)",
+      "gpu": "NVIDIA RTX 2080 Ti (11 GB VRAM)",
       "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"],
       "pool": {
         "port": 47702, "watts": 45,
         "home": "E:/dev/envy-pool",
         "gpu_slots": 3,
-        "gpu_gb": 8,
+        "gpu_gb": 11,
         "tools": { "cargo": "E:/dev/toolchains/Rust/cargo/bin/cargo.exe" },
         "env": { "CARGO_HOME": "E:\\dev\\toolchains\\Rust\\cargo", "RUSTUP_HOME": "E:\\dev\\toolchains\\rustup-home" }
       }

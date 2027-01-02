@@ -1081,7 +1081,9 @@ defmodule Pool.Queue do
         "helper" => Pool.Config.helper(),
         "tasks" => Pool.Config.home("tasks"),
         "data" => Pool.Config.data([]),
-        "outputs" => outputs
+        "outputs" => outputs,
+        # Where they are, for when there may be too many for one command.
+        "folders" => for(t <- tasks, t.files != [], do: Pool.Config.data(["results", t.done_key]))
       })
 
     files = if own?(b), do: for(t <- tasks, "files/" <> rel <- t.files, uniq: true, do: rel), else: []

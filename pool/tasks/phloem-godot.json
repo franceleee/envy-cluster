@@ -6,5 +6,6 @@
   "run": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-godot.ps1", "-Files", "{files}", "-Cache", "{cache}", "-Out", "{out}", "-Godot", "{tool:godot}", "-Check", "{item}"],
   "needs": {"cores": 2, "ram_mb": 1500, "gpu": true},
   "timeout_s": 300,
-  "final": ["Parse Error"]
+  "final": ["Parse Error"],
+  "finish": ["{tool:powershell}", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{tasks}/phloem-pictures.ps1", "-Project", "{project}", "{folders}"]
 }

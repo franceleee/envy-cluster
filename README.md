@@ -35,7 +35,7 @@ In the folder of any project:
 - `pool stop`: ends it on this PC until the next sign-in or `pool start`. The others go on. `pool stop all` ends all of them.
 
 For Phloem:
-- `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder. `-Only rust,panel` runs only those. `-MaxWait 60` gives up with exit code 75 when no PC starts on it in that time.
+- `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder, except that the pictures of the Godot checks go in `scratch`, as with `tools\check.ps1`. `-Only rust,panel` runs only those. `-MaxWait 60` gives up with exit code 75 when no PC starts on it in that time.
 - `pool build`: compiles it and puts `phloem_gdext.dll` in that folder's `target\debug`.
 - `pool shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, put together in `scratch\all23.png`.
 
@@ -103,7 +103,7 @@ So it pays for large batches. A task has to take much longer than starting its p
 - `expect`: files it must make. `fail_on`: words in its output that mean failure, for programs that report success anyway. `final`: words in the reason of a failure that mean another try is useless.
 - `prepare`: a command that runs once per PC before the first task, such as compiling, see `phloem-tests.json`. It gets the folder `{cache}`, which stays for the next batch. Batches with other files wait until the ones using it are done. If it fails, the batch fails without trying it again for every task.
 - `env`: variables for the programs. What only one PC needs, such as where its Rust is, goes under `tools` and `env` of that PC in `cluster.json`.
-- `finish` and `result`: the command that puts everything together on the PC where it was handed in, and where the result goes.
+- `finish` and `result` (`{outputs}` are all files that were made, `{folders}` their folders): the command that puts everything together on the PC where it was handed in, and where the result goes.
 
 Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1` to install it, and add a command to `pool.ps1`.
 
