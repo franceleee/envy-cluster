@@ -74,18 +74,20 @@ function Find-Phloem([string]$From) {
 
 # Waits for batches to end, and returns them.
 function Wait-Batch([string[]]$Ids, [string]$Title) {
-    $since = Get-Date; $told = $false; $began = $false
+    $since = Get-Date; $told = $false
     do {
         Start-Sleep -Milliseconds 500
         $s = Invoke-Pool GET state
         $b = @($s.batches | Where-Object { $_.id -in $Ids })
-        if ($b.tasks | Where-Object { $_.status -ne "queued" }) { $began = $true }
+        # Waiting: no PC works on any of it. Also when PCs gave it back because they miss the program.
+        $open = @($b.tasks | Where-Object { $_.status -notin "done", "failed", "cancelled" })
+        if (-not $open -or ($open | Where-Object { $_.status -ne "queued" })) { $since = Get-Date; $told = $false }
         $waited = ((Get-Date) - $since).TotalSeconds
-        if (-not $began -and $MaxWait -and $waited -gt $MaxWait) {
+        if ($MaxWait -and $waited -gt $MaxWait) {
             foreach ($id in $Ids) { try { $null = Invoke-Pool POST "batches/$id/cancel" @{} } catch { } }
-            Write-Host "[Envy Pool: no PC could start on this in $MaxWait seconds. $(Get-Why $s)]"; exit 75
+            Write-Host "[Envy Pool: no PC could start on this in $MaxWait seconds. $(Get-Why $s $b)]"; exit 75
         }
-        if (-not $began -and -not $told -and $waited -gt 10) { $told = $true; Write-Host "[Envy Pool: waiting for a PC. $(Get-Why $s)]" }
+        if (-not $told -and $waited -gt 10) { $told = $true; Write-Host "[Envy Pool: waiting for a PC. $(Get-Why $s $b)]" }
         if (-not $b) { throw "The pool does not know $Ids any more" }
         $done = ($b | Measure-Object done -Sum).Sum; $count = ($b | Measure-Object count -Sum).Sum
         Write-Progress "Envy Pool: $Title" -Status "$done of $count" -PercentComplete (100 * $done / $count)
@@ -94,8 +96,10 @@ function Wait-Batch([string[]]$Ids, [string]$Title) {
     $b
 }
 
-function Get-Why($State) {
-    (@($State.nodes) | ForEach-Object { "$($_.hostname): $(if (-not $_.report) { 'off' } elseif (-not $_.on) { 'turned off for jobs' } elseif ($_.used) { $_.used } else { $_.mode })" }) -join ", "
+function Get-Why($State, $Batches) {
+    $from = ($Batches | Measure-Object made -Minimum).Minimum
+    $missing = @($State.events | Where-Object { $_.at -ge $from -and $_.text -match "is not on this PC, ($(($Batches | ForEach-Object { [regex]::Escape($_.name) }) -join '|')) goes" } | ForEach-Object { $_.text -replace ', \S+ goes elsewhere$' } | Select-Object -Unique)
+    (@($missing) + @(@($State.nodes) | ForEach-Object { "$($_.hostname): $(if (-not $_.report) { 'off' } elseif (-not $_.on) { 'turned off for jobs' } elseif ($_.used) { $_.used } else { $_.mode })" })) -join ", "
 }
 
 function Get-Who($Batches) { ($Batches.tasks | Where-Object status -eq "done" | Group-Object node | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ", " }
