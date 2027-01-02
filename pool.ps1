@@ -196,6 +196,11 @@ switch ($Command) {
         )
         if ($NoWait) { "Batches $($ids -join ' and ') are handed in."; return }
         $b = Wait-Batch $ids $title
+        # When all went well the pool brought the pictures already. After a failure they are needed even more.
+        foreach ($x in $b | Where-Object { $_.name -like "*-godot" -and $_.status -eq "failed" }) {
+            $made = @(Get-ChildItem "$root\data\results" -Directory -Filter "$($x.id)-*" | Sort-Object LastWriteTime | ForEach-Object { $_.FullName })
+            if ($made) { & powershell -NoProfile -ExecutionPolicy Bypass -File "$root\tasks\phloem-pictures.ps1" -Project $project @made }
+        }
         foreach ($x in $b | Sort-Object id) {
             $what = if ($x.name -like "*-godot") { "Godot checks" } else { "Rust tests" }
             "$($what): $(if ($x.status -eq 'done') { 'passed' } else { $x.status })"
