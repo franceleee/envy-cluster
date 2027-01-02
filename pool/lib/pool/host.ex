@@ -79,5 +79,5 @@ defmodule Pool.Host do
   end
 
   # The names pool-helper uses. Mentioned here so that they exist as atoms.
-  def keys, do: ~w(cpu user_cpu gpu user_gpu ram_free ram_total idle full ac battery cores own_ram cpu_temp gpu_temp top_cpu)a
+  def keys, do: ~w(cpu user_cpu gpu user_gpu ram_free ram_total idle full ac battery cores own_ram cpu_temp gpu_temp top_cpu sound)a
 end

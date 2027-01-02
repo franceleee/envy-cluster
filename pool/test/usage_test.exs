@@ -43,7 +43,8 @@ defmodule Pool.UsageTest do
     assert [{i, ^one}] = Enum.filter(parts, &elem(&1, 1))
     assert i == div(at - from, 900)
     assert Usage.tail(file, 0) |> byte_size() == Usage.sizes()[file]
-    assert Usage.read(Date.add(today, -2), Date.add(today, -1))["a"].jobs == []
+    # In the first days of a month there is no file for the days before.
+    assert Map.get(Usage.read(Date.add(today, -2), Date.add(today, -1)), "a", %{jobs: []}).jobs == []
   end
 
   test "the page says how many lanes were at work, and what held them back" do
@@ -78,7 +79,7 @@ defmodule Pool.UsageTest do
     more = %{cpu_temp: 71, cpu_max: 93, gpu_temp: 50, gpu_max: 55, may: 1.0, top: ["game & co.exe", 40]}
     minutes = for i <- 0..25, do: ["m", at + i * 60, 10, 50, 0, 0, 5, 40, 1, 4, more]
     write.("main", minutes ++ before ++ for(i <- 1..5, do: j.(i, i * 60, "main-1", 0)))
-    bad = ["j", at + 200, "check-godot", "phloem-godot", "verify_x", "main", 2, 60, "failed", "stopped after 300 seconds", "main-1", at, true]
+    bad = ["j", at + 200, "check-godot", "phloem-godot", "verify_x", "main", 2, 60, "failed", "stopped after 300 seconds", "main-1", at, true, "the more economical PCs are full"]
     write.("worker", minutes ++ before ++ [bad] ++ for(i <- 1..5, do: j.(i + 5, i * 60, "main-1", 0)))
     html = page(nodes)
     # A tenth of 8 lanes for the pool, half for other programs.
@@ -92,6 +93,8 @@ defmodule Pool.UsageTest do
           "11 pieces on HP-ENVY and OTHER",
           "1 of 11 failed",
           "What still fails",
+          "Who did the work, and why",
+          "1 piece: the more economical PCs are full",
           "verify_x"
         ],
         do: assert(html =~ text)

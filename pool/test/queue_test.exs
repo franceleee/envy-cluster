@@ -226,6 +226,42 @@ defmodule Pool.QueueTest do
     given(1)
   end
 
+  test "a heavy job leaves the PC that somebody starts to use, and the reason is known", c do
+    report(c.q, "a")
+    report(c.q, "b")
+    {:ok, _} = Queue.submit(order(c, ["1"]), c.q)
+    [{first, spec}] = given(1)
+    assert is_binary(spec.about.why)
+    other = if first == "a", do: "b", else: "a"
+    used = %{mode: :light, cores: 0, limit: 0, gentle: 0, used: "you are using it"}
+    report(c.q, first, used, %{jobs: %{spec.key => true}})
+    # Not at once: somebody may only look for a moment.
+    refute_receive {:given, _, _}, 1000
+    :sys.replace_state(c.q, fn s -> %{s | tasks: Map.new(s.tasks, fn {id, t} -> {id, %{t | paused: t.paused - 21_000}} end)} end)
+    key = spec.key
+    assert_receive {:host, ^first, {:stop, ^key}}, 2000
+    assert_receive {:given, ^other, _}, 2000
+    assert Enum.find(Queue.view(c.q).nodes, &(&1.name == first)).used == "you are using it"
+  end
+
+  test "small work goes on gently when somebody uses every PC, heavy work waits", c do
+    used = %{mode: :light, cores: 0, limit: 2, gentle: 2, used: "you are using it"}
+    report(c.q, "a", used)
+    {:ok, _} = Queue.submit(Map.put(order(c, ["1"]), "needs", %{"cores" => 3}), c.q)
+    refute_receive {:given, _, _}, 100
+    {:ok, _} = Queue.submit(order(c, ["2"]), c.q)
+    assert [{"a", %{vars: %{"item" => "2"}}}] = given(1)
+  end
+
+  test "a job that made sound is not tried on the next PC", c do
+    report(c.q, "a")
+    report(c.q, "b")
+    {:ok, _} = Queue.submit(order(c, ["1"]), c.q)
+    job(hd(given(1)), c.q, {:failed, "exit code 9003: stopped because it made sound"})
+    refute_receive {:given, _, _}, 200
+    assert settled(c.q).status == :failed
+  end
+
   test "cancelling stops the jobs", c do
     report(c.q, "a")
     {:ok, id} = Queue.submit(order(c, ["1"]), c.q)

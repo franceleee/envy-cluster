@@ -30,7 +30,7 @@ defmodule Pool.Type do
     n = type["needs"]
     words = type["run"] ++ (type["prepare"]["run"] || [])
     tools = for word <- words, [_, tool] <- Regex.scan(~r/\{tool:([\w.-]+)\}/, word), uniq: true, do: tool
-    %{cores: n["cores"], ram_mb: n["ram_mb"], gpu: n["gpu"] == true, tools: tools}
+    %{cores: n["cores"], ram_mb: n["ram_mb"], gpu: n["gpu"] == true, nvidia: n["nvidia"] == true, tools: tools}
   end
 
   @doc "Defaults from the file, then what was asked for. Unknown or missing ones are an error."

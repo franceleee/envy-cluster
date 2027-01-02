@@ -20,23 +20,32 @@ defmodule Pool.PureTest do
     Policy.may(Enum.reduce(reports, Policy.new(), &Policy.update(&2, &1)), List.last(reports), 2, battery_min)
   end
 
-  test "what the owner leaves free is used, with a margin" do
-    assert %{mode: :free, cores: 7, gpu: 2, ram: 6500} = after_reports([%{user_cpu: 2}])
-    assert %{mode: :light, cores: 6} = after_reports([%{user_cpu: 2, idle: 3}])
-    assert %{mode: :light, cores: 9} = after_reports([%{user_cpu: 2, idle: 3}], 12)
+  test "what is free of a PC that nobody uses is used" do
+    assert %{mode: :free, cores: 7, gpu: 2, ram: 6500, used: nil} = after_reports([%{user_cpu: 2}])
     assert %{mode: :battery, cores: 0, limit: 0, gpu: 0} = after_reports([%{ac: 0}])
     assert %{mode: :free, cores: 7, gpu: 2} = after_reports([%{ac: 0, battery: 55, user_cpu: 2}], 8, 30)
     assert %{mode: :battery, cores: 0, limit: 0, gpu: 0} = after_reports([%{ac: 0, battery: 25}], 8, 30)
     assert after_reports([%{ram_free: 1000}]).ram == 0
   end
 
-  test "a light game leaves room, a heavy one does not, and after it the PC takes work again within seconds" do
-    game = %{full: 1, idle: 0}
-    assert %{mode: :light, cores: 7, gpu: 1} = after_reports([Map.merge(game, %{user_cpu: 10, user_gpu: 25})], 12)
-    heavy = Map.merge(game, %{user_cpu: 70, user_gpu: 97})
-    assert %{mode: :busy, cores: 0, gpu: 0} = after_reports([heavy], 12)
-    assert %{cores: 2} = after_reports([heavy, %{idle: 0}])
-    assert %{cores: 5, gpu: 2} = after_reports([heavy | List.duplicate(%{idle: 0}, 7)])
+  test "a PC that somebody uses is left alone, whichever it is" do
+    assert %{mode: :light, cores: 0, gpu: 0, gentle: 6, used: "you are using it"} = after_reports([%{user_cpu: 2, idle: 170}])
+    assert %{cores: 7, used: nil} = after_reports([%{user_cpu: 2, idle: 181}])
+    # A game or a render has all of it, also when its owner is away.
+    assert %{cores: 0, gentle: 0, limit: 0, used: "a full screen app" <> _} = after_reports([%{full: 1}])
+    render = List.duplicate(%{user_cpu: 60}, 5)
+    assert %{cores: 0, gentle: 0, used: "a heavy program" <> _} = after_reports(render)
+    assert %{cores: 0, used: "a heavy program" <> _} = after_reports(List.duplicate(%{user_gpu: 70}, 5))
+    # A short peak is not a render.
+    assert %{used: nil} = after_reports(Enum.take(render, 2))
+    assert %{used: nil, cores: cores} = after_reports(render ++ List.duplicate(%{user_cpu: 2}, 12))
+    assert cores >= 6
+  end
+
+  test "who listens to something uses the PC, also in a quiet part" do
+    music = [%{sound: 1}]
+    assert %{cores: 0, used: "it is playing sound"} = after_reports(music ++ List.duplicate(%{sound: 0}, 20))
+    assert %{used: nil} = after_reports(music ++ List.duplicate(%{sound: 0}, 31))
   end
 
   test "load by the pool itself does not count" do
@@ -60,6 +69,17 @@ defmodule Pool.PureTest do
     assert {_, ["2", "1"]} = Policy.pause(Policy.new(), %{mode: :battery, cores: 0, limit: 0, gpu: 0}, [job("1"), job("2")])
     p = %{Policy.new() | over: 2}
     assert {_, ["1"]} = Policy.pause(p, %{mode: :light, cores: 8, limit: 8, gpu: 0}, [job("1", %{gpu: true}), job("2")])
+  end
+
+  test "when somebody starts to use the PC, heavy jobs stop and small ones may end, but not under a game" do
+    jobs = [job("big", %{cores: 4}), job("small"), job("picture", %{gpu: true})]
+    p = %{Policy.new() | over: 2}
+    typing = %{mode: :light, cores: 0, limit: 6, gentle: 6, gpu: 0, used: "you are using it"}
+    assert {_, ["picture", "big"]} = Policy.pause(p, typing, jobs)
+    assert {_, ["picture", "small", "big"]} = Policy.pause(p, %{typing | limit: 0, gentle: 0}, jobs)
+    # And they stay so while it lasts.
+    waiting = Enum.map(jobs, &%{&1 | paused: &1.key != "small"})
+    assert {_, ["picture", "big"]} = Policy.pause(Policy.new(), typing, waiting)
   end
 
   defp task(id, opts \\ []) do
@@ -99,31 +119,100 @@ defmodule Pool.PureTest do
     assert [{1, "b"}] = Plan.assign([task(1)], [pc("a"), pc("b")], %{{"t", "a"} => 9.0, {"t", "b"} => 3.0})
   end
 
-  test "a laptop goes before a desktop when that makes little difference" do
-    pcs = [pc("a", thirst: 1), pc("b")]
-    assert [{1, "b"}] = Plan.assign([task(1)], pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 3.3})
-    assert [{1, "a"}] = Plan.assign([task(1)], pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 6.0})
-    # Full laptops do not hold up work.
-    assert length(Plan.assign(for(i <- 1..8, do: task(i)), pcs, %{{"t", "a"} => 3.0, {"t", "b"} => 3.0})) == 8
+  # The three PCs as they are, with the electricity that was measured.
+  defp three(opts \\ []) do
+    for {name, o} <- [
+          main: [cores: 11, total: 12, watts: 20],
+          worker: [cores: 7, total: 8, watts: 18],
+          desktop: [cores: 11, total: 12, watts: 45, thirst: 1, gpu_gb: 8]
+        ],
+        do: pc(to_string(name), Keyword.merge(o, opts[name] || []))
   end
 
-  test "a laptop goes first when it is only a little slower, also for graphics" do
-    pcs = [pc("a", thirst: 1), pc("b")]
-    for gpu <- [false, true] do
-      one = [task(1, needs: [gpu: gpu])]
-      assert [{1, "b"}] = Plan.assign(one, pcs, %{{"t", "a"} => 10.0, {"t", "b"} => 12.0})
-      assert [{1, "a"}] = Plan.assign(one, pcs, %{{"t", "a"} => 10.0, {"t", "b"} => 14.0})
+  @as_fast %{{"t", "main"} => 10.0, {"t", "worker"} => 8.0, {"t", "desktop"} => 10.0}
+  @in_use [cores: 0, gpu: 0, open: false]
+
+  defp who(tasks, pcs, seconds \\ @as_fast, worn \\ %{}), do: tasks |> Plan.assign(pcs, seconds, worn) |> Enum.map(&elem(&1, 1))
+
+  test "the fastest PC does not win by being the fastest, but by using the least electricity" do
+    fast = %{@as_fast | {"t", "desktop"} => 6.0}
+    refute "desktop" in who([task(1)], three(), fast)
+    # So much faster that it uses less: then it is the better one.
+    faster = %{@as_fast | {"t", "desktop"} => 2.0}
+    assert [{1, "desktop", "uses the least electricity for this"}] = Plan.decide([task(1)], three(), faster)
+  end
+
+  test "the desktop never takes work that a laptop could do, without one of the reasons" do
+    reasons = [
+      "uses the least electricity for this",
+      "only this PC can do it",
+      "the more economical PCs are in use",
+      "the more economical PCs are full",
+      "it failed on the others",
+      "the other PCs are off"
+    ]
+
+    for n <- 1..12, usual <- [5, 60, 900], main <- [[], [cores: 1], @in_use], worker <- [[], [cores: 1], @in_use] do
+      tasks = for i <- 1..n, do: Map.put(task(i), :usual, usual)
+      picks = Plan.decide(tasks, three(main: main, worker: worker), @as_fast)
+      for {_, "desktop", why} <- picks, do: assert(why in reasons)
+      free? = main == [] or worker == []
+      if free?, do: refute(elem(hd(picks), 1) == "desktop")
+      # Small work waits a moment for a laptop, even if both are full now.
+      if usual == 5 and (main != @in_use or worker != @in_use), do: refute(Enum.any?(picks, &(elem(&1, 1) == "desktop")))
     end
   end
 
-  test "when the laptop is already working, the next piece goes to the desktop" do
-    same = %{{"t", "a"} => 10.0, {"t", "b"} => 10.0}
-    assert [{1, "b"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b")], same)
-    assert [{1, "a"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b", cores: 4)], same)
-    assert [{1, "a"}] = Plan.assign([task(1)], [pc("a", thirst: 1), pc("b", cores: 0)], same)
-    graphics = for i <- 1..3, do: task(i, needs: [gpu: true, cores: 1])
-    picks = Plan.assign(graphics, [pc("a", thirst: 1, gpu: 3), pc("b", gpu: 1)], same)
-    assert Enum.frequencies_by(picks, &elem(&1, 1)) == %{"a" => 2, "b" => 1}
+  test "much work for full laptops does not wait: the desktop helps" do
+    many = for i <- 1..20, do: Map.put(task(i), :usual, 300)
+    picks = Plan.decide(many, three(), @as_fast)
+    assert picks |> Enum.frequencies_by(&elem(&1, 1)) == %{"main" => 5, "worker" => 3, "desktop" => 5}
+    assert {_, _, "the more economical PCs are full"} = Enum.find(picks, &(elem(&1, 1) == "desktop"))
+    # Neither does little work that is waiting for long already.
+    full = three(main: [cores: 0], worker: [cores: 0])
+    little = Map.put(task(1), :usual, 5)
+    assert [] = Plan.assign([little], full, @as_fast)
+    assert [{1, "desktop"}] = Plan.assign([Map.put(little, :waited, 130)], full, @as_fast)
+  end
+
+  test "the PC somebody uses is skipped, be it a laptop or the desktop" do
+    assert ["worker"] = who([task(1)], three(main: @in_use))
+    assert ["main"] = who([task(1)], three(worker: @in_use))
+    assert [{1, "desktop", "the more economical PCs are in use"}] = Plan.decide([task(1)], three(main: @in_use, worker: @in_use), @as_fast)
+    assert [] = who([task(1)], three(main: @in_use, worker: @in_use, desktop: @in_use))
+  end
+
+  test "when somebody uses every PC, small work goes on gently and heavy work waits" do
+    gentle = [cores: 3, gpu: 0, open: false, gentle: true]
+    pcs = three(main: gentle, worker: gentle, desktop: gentle)
+    assert [_] = who([task(1)], pcs)
+    assert [] = who([task(1, needs: [cores: 3])], pcs)
+    assert [] = who([Map.put(task(1), :usual, 600)], pcs)
+  end
+
+  test "work for an NVIDIA card waits for the desktop" do
+    cuda = [task(1, needs: [gpu: true, nvidia: true])]
+    assert [{1, "desktop", "only this PC can do it"}] = Plan.decide(cuda, three(), @as_fast)
+    assert [] = who(cuda, three(desktop: @in_use))
+    # Ordinary graphics do not need it.
+    refute "desktop" in who([task(1, needs: [gpu: true])], three())
+  end
+
+  test "work that needs more memory than a laptop has goes to the desktop" do
+    small = [ram: 14_000, ram_total: 14_000]
+    pcs = three(main: small, worker: small, desktop: [ram: 40_000, ram_total: 46_000])
+    assert [{1, "desktop", "only this PC can do it"}] = Plan.decide([task(1, needs: [ram_mb: 20_000])], pcs, @as_fast)
+  end
+
+  test "the PCs that use about as little take turns by how much they worked this week" do
+    assert ["worker"] = who([task(1)], three(), @as_fast, %{"main" => 9000, "worker" => 1000})
+    assert ["main"] = who([task(1)], three(), @as_fast, %{"main" => 1000, "worker" => 9000})
+    # Even when it is the most economical by far, nobody does nearly everything.
+    worker = %{@as_fast | {"t", "worker"} => 6.0}
+    assert ["worker"] = who([task(1)], three(), worker, %{"main" => 4000, "worker" => 4000, "desktop" => 500})
+    assert ["main"] = who([task(1)], three(), worker, %{"main" => 2000, "worker" => 9000})
+    # Unless it is the only laptop that is free.
+    assert ["worker"] = who([task(1)], three(main: @in_use), worker, %{"main" => 2000, "worker" => 9000})
   end
 
   test "a PC that got the long pieces does not count as slow" do

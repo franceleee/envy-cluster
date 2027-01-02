@@ -20,7 +20,7 @@
       "gpu": "AMD Radeon Vega 7 (iGPU)",
       "roles": ["interactive-dev", "godot-ui", "agent-orchestrator", "parallel-shots"],
       "pool": {
-        "port": 47700,
+        "port": 47700, "watts": 20,
         "home": "E:/dev/envy-pool",
         "laptop": true,
         "battery_min": 30,
@@ -40,7 +40,7 @@
       "gpu": "AMD Radeon Vega 7 (iGPU)",
       "roles": ["cargo-build", "rust-tests", "godot-headless", "parallel-shots", "background-jobs"],
       "pool": {
-        "port": 47701,
+        "port": 47701, "watts": 18,
         "home": "E:/dev/worker/envy-pool",
         "laptop": true,
         "gpu_slots": 2,
@@ -58,7 +58,7 @@
       "gpu": "NVIDIA GTX 1080 (8 GB VRAM)",
       "roles": ["comfyui-3d", "cuda-generation", "heavy-renders", "local-ai"],
       "pool": {
-        "port": 47702,
+        "port": 47702, "watts": 45,
         "home": "E:/dev/envy-pool",
         "gpu_slots": 3,
         "gpu_gb": 8,

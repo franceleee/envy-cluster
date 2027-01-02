@@ -28,8 +28,9 @@ defmodule Pool.Config do
            home: p["home"],
            # How much graphics memory it has of its own. Only used to compare PCs.
            gpu_gb: p["gpu_gb"] || 0,
-           # When it makes no difference, the PC that uses less electricity gets the work.
            thirst: if(p["laptop"], do: 0, else: 1),
+           # How much more it needs with all threads busy than at rest, measured. The PC that needs the least for a piece gets it.
+           watts: p["watts"],
            port: p["port"],
            gpu_slots: p["gpu_slots"] || 0,
            battery_min: p["battery_min"],

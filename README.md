@@ -35,26 +35,31 @@ In the folder of any project:
 - `pool stop`: ends it on this PC until the next sign-in or `pool start`. The others go on. `pool stop all` ends all of them.
 
 For Phloem:
-- `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder.
+- `pool check`: compiles it, then runs all its Rust tests and Godot checks, as its own `tools\check.ps1` does. Changes nothing in that folder. `-Only rust,panel` runs only those. `-MaxWait 60` gives up with exit code 75 when no PC starts on it in that time.
 - `pool build`: compiles it and puts `phloem_gdext.dll` in that folder's `target\debug`.
 - `pool shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460`: Godot screenshots, put together in `scratch\all23.png`.
 
 **A command runs in a copy** of the folder, without `.git`, `target`, `node_modules`, `.venv` and the like. What it leaves in those stays for the next time, so compiling takes long only once per PC. Files it makes or changes come back, but never over a file you changed meanwhile: that one gets `.from-pool` behind its name. `-Out target\release\app.exe` also brings back a file from a folder that is left out. A PC without the program is skipped. Whole drives, the user folder, pictures, videos and music are refused.
 
-**What it may use of a PC** follows what is really free, every 2 seconds (`pool/lib/pool/policy.ex`):
+**A PC that somebody uses is left alone**, whichever of them it is (`pool/lib/pool/policy.ex`, looked at every 2 seconds). It counts as used when:
+- it was touched in the last 3 minutes, or it plays sound (until a minute after the last sound),
+- a full screen app is open, such as a game,
+- a heavy program of yours runs for 10 seconds, such as a render: more than 35% of the processor or 30% of the graphics card. Also when you are away.
 
-| | What stays for you |
-|---|---|
-| Processor | what other programs use, plus 1 thread, or a quarter of them when you touched the PC in the last 2 minutes, or a third with a full screen app |
-| Graphics | fewer jobs the more others use it, none from about half |
-| Memory | 1.5 GB, or 2.5 GB with a full screen app |
-| On battery | everything, jobs wait (unless `battery_min` is set for that PC in `cluster.json`, in which case jobs run down to that percentage) |
+Then it gets no new jobs. Heavy jobs that run there (more than 2 threads, or graphics) stop within seconds and start again on another PC after 20 seconds, or wait if there is none. Under a game or a render the small ones stop as well. Only when somebody uses **every** PC, small jobs go on gently, where just the keyboard or sound is in use. Heavy ones wait.
 
-Jobs run below normal priority. Some are paused when they stay in your way for 6 seconds, and go on when there is room. One that is paused for a minute starts again on another PC, if that has room.
+Of a free PC the pool uses what other programs leave, less 1 thread and 1.5 GB of memory. On battery jobs wait, unless `battery_min` is set for that PC in `cluster.json`: then they run down to that percentage. Jobs run below normal priority.
 
 **Who gets which piece** (`pool/lib/pool/plan.ex`):
-- Every piece goes to the PC that should finish it first. That follows from how fast each PC did such pieces before, compared with what those same pieces usually take, and from how full it is now.
-- A laptop needs far less electricity, so it goes first when it is at most a quarter slower (`@worth_it`), for graphics too. If it is slower than that, or already busy, the desktop gets the piece.
+- Franz's rule (2027-01-01): work goes where it makes sense for the use of electricity and for sharing the wear. The desktop must not win just because it is the fastest.
+- The PC that needs the least electricity for the whole piece gets it: how long such pieces take there, times what a busy thread costs there (`watts` in `cluster.json`).
+- Where that differs less than 15%, the PC that worked least in the last 7 days gets it. No PC does more than 55% of the work of a week if another economical one is free.
+- A PC that needs more than 1.5 times as much electricity, in practice the desktop, only helps when the others are full and it would take more than 2 minutes without it, when they are in use or off, or when only it can do the work.
+- `pool run -Nvidia` is for work that needs the NVIDIA card. It waits for the desktop.
+- Each piece remembers why its PC got it. The Usage page shows that, with the part of the work each PC did. A test fails when the desktop gets work without such a reason.
+
+Measured on 2027-01-01 from the records of the Energy Meter, processor only, all threads busy compared with at rest: `HP-ENVY` 20 W more, `HP-ENVY-4700U` 18 W, `Franz-Desktop` 45 W. For the same Phloem tests `HP-ENVY` took 0.96 and `HP-ENVY-4700U` 0.63 times as long as the desktop, partly because the desktop was in use. LADWP plan R-1A has the same price all day, so waiting for the night saves nothing.
+
 - Of one job the pieces that took longest before go first. A long one that starts last keeps everybody waiting at the end.
 - Of the jobs from one PC, the one with the least work left goes first. A long job moves up while it waits, so its turn always comes.
 - A failure that would only come back is not tried again: `final` in a kind of task holds the words that say so.
@@ -65,7 +70,7 @@ Jobs run below normal priority. Some are paused when they stay in your way for 6
 - Under it: which other programs were in the way, each PC with its temperatures, each job, and which pieces still fail and why.
 - "One PC: about" behind a job is the only estimate (`pool/lib/pool/saved.ex`): the same pieces on only the PC they were handed in on, from pieces that both PCs did before. With fewer than 5 of those there is no estimate.
 
-**Temperatures** of the processor and the graphics card come from MSI Afterburner, which has to run on that PC. They are on the first page now, and on the Usage page over time. From 90 °C (processor) or 85 °C (graphics card) they are marked as hot. The pool only shows them, it does not slow down for them.
+**Temperatures** of the processor and the graphics card come from MSI Afterburner, which has to run on that PC. They are on the first page now, and on the Usage page over time. From 90 °C (processor) or 85 °C (graphics card) they are marked as hot. The pool only shows them. That is on purpose: Franz looks after the cooling, and the laptops limit themselves (2027-01-01). Do not build a limit.
 
 **When a PC disappears:** every PC has the list of work, the files and the results. One of them, the lead, hands out the work. If it disappears, or its owner needs all of it for 30 seconds, the most capable PC that is available goes on.
 - Pieces on the other PCs just keep running. What ran on the lost one starts again, divided over the ones that are left.
@@ -112,7 +117,7 @@ Scripts for it go in the same folder, as `{tasks}`. Then run `.\pool\install.ps1
 **How it works**
 - `pool/lib` is one Elixir program, the same on every PC. `queue.ex` is the list of work and who hands it out, `merge.ex` makes one list of two, `host.ex` guards the own PC, `link.ex` connects each pair.
 - The PCs talk through SSH tunnels with the existing keys, one per pair, from whichever side works. The pool only listens on `127.0.0.1`, so no port is opened on the network. They also share a secret in `data\cookie`.
-- `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. That does not mute them: every task that starts Godot has to say `--audio-driver Dummy`, and a test checks it. If the pool dies, Windows ends the jobs with it.
+- `pool/helper/pool-helper.cs` is the Windows side: it reads the load, and runs jobs on a hidden desktop, so no window pops up. Without a hidden desktop a job does not start. That does not mute them: every task that starts Godot has to say `--audio-driver Dummy`, and a test checks it. A job that makes sound anyway is stopped within a moment and not tried on another PC. If the pool dies, Windows ends the jobs with it.
 - `usage.ex` keeps the history: per minute how much the pool and everything else used, the temperatures and the busiest other program, and every job. Each PC writes about itself in `data\usage` and copies what the others wrote, so every PC has all of it, for 400 days.
 - Logs are in `logs\pool.log`. In SSH Usage the tunnel is listed as "Envy Pool link" under automatic check-ins. The pool's work itself is not counted there.
 - `.\pool\install.ps1` on `HP-ENVY` tests and builds on the worker, then installs in `E:\dev\envy-pool` and `E:\dev\worker\envy-pool`. `-Release` also makes the download for other PCs. `-Uninstall` removes it. All PCs need the same version to work together.

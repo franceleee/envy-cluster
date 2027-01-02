@@ -85,11 +85,21 @@ defmodule Pool.Web.Usage do
       lanes: Lanes.count(all, lanes),
       crowders: all |> Lanes.crowders(lanes) |> Enum.take(3),
       failing: Lanes.failing(all),
+      shares: shares(pcs),
       runs: Enum.take(runs, 100),
       more: max(length(runs) - 100, 0),
       found: length(jobs),
       jobs: jobs |> Enum.sort_by(& &1.at, :desc) |> Enum.take(200)
     )
+  end
+
+  defp shares(pcs) do
+    all = pcs |> Enum.map(&Usage.work(&1.jobs)) |> Enum.sum()
+
+    for p <- pcs, all > 0 do
+      reasons = p.jobs |> Enum.map(&(&1[:here] || "not written down")) |> Enum.frequencies() |> Enum.sort_by(&{-elem(&1, 1), elem(&1, 0)})
+      %{name: p.name, hostname: p.hostname, percent: round(100 * Usage.work(p.jobs) / all), reasons: reasons}
+    end
   end
 
   defp since(nil, _), do: nil
@@ -192,6 +202,23 @@ defmodule Pool.Web.Usage do
                 <td class="num">{long(seconds(p.finished))}<span class="small">{count(length(p.finished), "piece")}</span></td>
                 <td class="num">{long(seconds(p.lost))}<span class="small">{count(length(p.lost), "piece")}</span></td>
                 <.degrees :for={{kind, limit} <- [cpu: 90, gpu: 85]} heat={p.heat[kind]} limit={limit} />
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section :if={@shares != []} aria-label="Who did the work, and why">
+        <h2>Who did the work, and why</h2>
+        <p class="small">The part of all work each PC did: seconds, times the threads a piece was given. Why it got a piece is written down from version 0.4.0 on.</p>
+        <div class="wide">
+          <table>
+            <thead><tr><th>PC</th><th class="num">Part of the work</th><th>Why it got its pieces</th></tr></thead>
+            <tbody>
+              <tr :for={s <- @shares}>
+                <td><i class={"key k-" <> s.name}></i>{s.hostname}</td>
+                <td class="num">{s.percent}%</td>
+                <td><span :for={{why, n} <- s.reasons} class="small">{count(n, "piece")}: {why}</span></td>
               </tr>
             </tbody>
           </table>

@@ -17,8 +17,10 @@ defmodule Pool.Queue do
 
   @tries 2
   @drops 5
-  @move_after 60_000
+  @move_after 20_000
   @silent_after 15_000
+  # What pool-helper says when it stopped a job that made sound. Another PC would make the same sound.
+  @loud "stopped because it made sound"
   @keep_batches 50
   # After a start, first look who else is there: they may have gone on with this PC's work.
   @look_around 10_000
@@ -80,7 +82,7 @@ defmodule Pool.Queue do
   # For any command: what it needs, and files it makes in a folder that is normally left out.
   defp adjust(type, order) do
     needs =
-      for {k, v} <- order["needs"] || %{}, k in ["cores", "ram_mb", "gpu"], is_boolean(v) or (is_integer(v) and v > 0), do: {k, v}
+      for {k, v} <- order["needs"] || %{}, k in ["cores", "ram_mb", "gpu", "nvidia"], is_boolean(v) or (is_integer(v) and v > 0), do: {k, v}
 
     type = Map.update!(type, "needs", &Map.merge(&1, Map.new(needs)))
     if is_list(order["out"]), do: Map.put(type, "out", Enum.filter(order["out"], &is_binary/1)), else: type
@@ -148,6 +150,8 @@ defmodule Pool.Queue do
       odd: %{},
       asked: %{},
       busy: %{},
+      # How much each PC worked lately (Pool.Usage.worn).
+      worn: opts[:worn] || %{},
       ticked: now(),
       dirty: true,
       unsaved: false,
@@ -161,6 +165,8 @@ defmodule Pool.Queue do
     s.host.(s.me, {:lead, nil})
     :timer.send_interval(500, :tick)
     :timer.send_interval(6 * 3_600_000, :clean)
+    :timer.send_interval(600_000, :worn)
+    send(self(), :worn)
     send(self(), :clean)
     {:ok, s}
   end
@@ -396,6 +402,15 @@ defmodule Pool.Queue do
     s = if s.unsaved, do: save(s), else: s
     {:noreply, %{s | dirty: false}}
   end
+
+  # Reading it takes a moment.
+  def handle_info(:worn, s) do
+    me = self()
+    if Process.whereis(Pool.Usage), do: Task.Supervisor.start_child(Pool.Tasks, fn -> send(me, {:worn, Pool.Usage.worn()}) end)
+    {:noreply, s}
+  end
+
+  def handle_info({:worn, worn}, s), do: {:noreply, %{s | worn: worn}}
 
   def handle_info(:clean, s) do
     open = for {id, b} <- s.batches, b.status not in @ended or b.owed, do: id
@@ -696,8 +711,10 @@ defmodule Pool.Queue do
     # Slower or faster than usual for this very piece.
     speed = t[:usual] && took / t.usual
     seconds = if speed, do: Map.update(seconds, {:speed, t.type, t.node}, speed, &(&1 * 0.7 + speed * 0.3)), else: seconds
+    worked = took * t.needs.cores / max(s.nodes[t.node].report[:cores] || 8, 1)
+    worn = Map.update(s.worn, t.node, worked, &(&1 + worked))
     t = %{idle(t) | status: :done, seconds: took, files: files, done_by: t.node, done_key: t.key, error: nil}
-    %{s | seconds: seconds} |> put_task(t) |> settle(elem(t.id, 0))
+    %{s | seconds: seconds, worn: worn} |> put_task(t) |> settle(elem(t.id, 0))
   end
 
   defp job(s, t, {:unable, why}) do
@@ -725,7 +742,7 @@ defmodule Pool.Queue do
     s = event(s, "#{t.item} failed on #{label(s, t.node)}: #{why}")
     type = s.batches[elem(t.id, 0)].type
     # Some failures come back on every PC. Trying those again only takes the time of work that can succeed.
-    last? = t.fails >= (type["tries"] || @tries) or String.contains?(why, type["final"] || [])
+    last? = t.fails >= (type["tries"] || @tries) or String.contains?(why, [@loud | type["final"] || []])
     ended = %{idle(t) | status: if(last?, do: :failed, else: :queued), error: why, files: files, done_key: t.key}
     # Kept when the next try works: a failure on one PC only is worth knowing.
     ended = Map.put(ended, :earlier, if(last?, do: nil, else: "#{label(s, t.node)}: #{why}"))
@@ -810,7 +827,7 @@ defmodule Pool.Queue do
 
     stuck =
       Enum.find_value(s.tasks, fn {_, t} ->
-        t.paused && now() - t.paused > @move_after && Enum.any?(rooms, &(&1.name != t.node and Plan.fits?(t, &1))) && t
+        t.paused && now() - t.paused > @move_after && goes(s, %{t | avoid: [t.node | t.avoid]}, rooms) not in [nil, t.node] && t
       end)
 
     if stuck, do: move(s, stuck), else: s
@@ -827,11 +844,20 @@ defmodule Pool.Queue do
 
       late =
         Enum.find(waiting, fn t ->
-          Enum.any?(rooms, &(&1.name != t.node and &1.name not in t.avoid and Plan.fits?(t, &1) and prepared?(s, t, &1.name)))
+          to = goes(s, %{t | avoid: [t.node | t.avoid]}, rooms)
+          to not in [nil | t.avoid] and to != t.node and prepared?(s, t, to)
         end)
 
       # Only once: it never comes back to the PC it left.
       if late, do: move(s, %{late | avoid: [late.node | late.avoid]}), else: s
+    end
+  end
+
+  # Where it would go now.
+  defp goes(s, t, rooms) do
+    case Plan.decide([t], rooms, s.seconds, s.worn) do
+      [{_, node, _}] -> node
+      [] -> nil
     end
   end
 
@@ -869,16 +895,27 @@ defmodule Pool.Queue do
     else
       running = for {_, %{status: :running} = t} <- s.tasks, do: t
 
+      waited = Map.new(s.batches, fn {id, b} -> {id, now_s() - b.made} end)
+
       queued
-      |> Plan.fair(running, Map.new(s.batches, fn {id, b} -> {id, now_s() - b.made} end))
-      |> Plan.assign(rooms(s), s.seconds)
-      |> Enum.reduce(s, fn {id, node}, s -> give(s, s.tasks[id], node) end)
+      |> Plan.fair(running, waited)
+      |> Enum.map(&Map.put(&1, :waited, waited[elem(&1.id, 0)]))
+      |> Plan.decide(rooms(s), s.seconds, s.worn)
+      |> Enum.reduce(s, fn {id, node, why}, s -> give(s, Map.put(s.tasks[id], :why, why), node) end)
     end
   end
 
   defp schedule(s), do: s
 
+  # Somebody uses every PC that is there. Then small work goes on gently.
+  defp gentle?(s) do
+    here = for name <- s.members, name not in s.off, %{report: r} when r != nil <- [s.nodes[name]], r.may.mode != :battery, do: r.may
+    here != [] and Enum.all?(here, &(&1[:used] != nil))
+  end
+
   defp rooms(s) do
+    gentle? = gentle?(s)
+
     for name <- s.members, %{report: r} = n = s.nodes[name], r != nil do
       mine = for {_, %{node: ^name} = t} <- s.tasks, do: t
       # Older jobs already show in the free memory.
@@ -894,10 +931,15 @@ defmodule Pool.Queue do
       %{
         name: name,
         total: r.cores,
-        cores: if(open?, do: r.may.cores - Enum.sum(for t <- mine, do: t.needs.cores), else: 0),
+        cores: if(open?, do: if(gentle?, do: r.may.gentle, else: r.may.cores) - Enum.sum(for t <- mine, do: t.needs.cores), else: 0),
         ram: r.may.ram - Enum.sum(young),
         gpu: r.may.gpu - Enum.count(mine, & &1.needs.gpu),
         gpu_slots: n.gpu_slots,
+        gpu_gb: n.gpu_gb,
+        ram_total: r.ram_total - 1500,
+        open: open? and r.may[:used] == nil and r.may.mode != :battery,
+        gentle: gentle?,
+        watts: n[:watts],
         tools: r.tools,
         cache: for(%{cache: {cache, copy}} <- mine, into: %{}, do: {cache, copy}),
         own: own,
@@ -917,7 +959,7 @@ defmodule Pool.Queue do
       snapshot: b.snapshot,
       run: b.type["run"],
       batch: public(bid),
-      about: %{batch: b.name, type: t.type, item: t.item, home: t.home, id: public(bid), made: b.made, gpu: t.needs.gpu},
+      about: %{batch: b.name, type: t.type, item: t.item, home: t.home, id: public(bid), made: b.made, gpu: t.needs.gpu, why: t[:why]},
       needs: t.needs,
       prepare: b.type["prepare"],
       own: if(own?(b), do: %{project: "#{b.home} #{b.project}", prune: b.type["prune"], out: b.type["out"] || []}),
@@ -1224,7 +1266,8 @@ defmodule Pool.Queue do
             jobs: length(mine),
             cores_used: Enum.sum(for t <- mine, do: t.needs.cores),
             cores_may: if(may, do: may.cores, else: 0),
-            paused: Enum.count(mine, & &1.paused)
+            paused: Enum.count(mine, & &1.paused),
+            used: may && may[:used]
           }
         end,
       batches:
@@ -1233,7 +1276,7 @@ defmodule Pool.Queue do
             for t <- tasks_of(s, b.id) do
               t
               |> Map.take([:item, :status, :stage, :seconds, :error, :drops, :fails, :earlier])
-              |> Map.merge(%{node: t.node || t.done_by, paused: t.paused != nil, log: log(t)})
+              |> Map.merge(%{node: t.node || t.done_by, paused: t.paused != nil, log: log(t), why: t[:why]})
             end
 
           b

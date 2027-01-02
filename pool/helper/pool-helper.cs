@@ -76,10 +76,20 @@ static class PoolHelper
 
         // Windows opened by a job go to a desktop of their own, so they never cover the screen or take the keyboard.
         const string desktop = "EnvyPool";
-        IntPtr hidden = CreateDesktop(desktop, null, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+        IntPtr hidden = IntPtr.Zero;
+        int refused = 0;
+        // It can be refused for a moment, while the last job before this one is just leaving it.
+        for (int i = 0; i < 50 && hidden == IntPtr.Zero; i++)
+        {
+            if (i > 0) Thread.Sleep(100);
+            hidden = CreateDesktop(desktop, null, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+            if (hidden == IntPtr.Zero) refused = Marshal.GetLastWin32Error();
+        }
+        // Never on the screen of whoever sits there.
+        if (hidden == IntPtr.Zero) { Say("O not started: Windows gave no hidden desktop (" + refused + ")"); Say("X 9004"); return 0; }
 
         SafeFileHandle outRead;
-        PROCESS_INFORMATION child = Launch(command, hidden == IntPtr.Zero ? null : desktop, 0x4 /* suspended */, null, out outRead);
+        PROCESS_INFORMATION child = Launch(command, desktop, 0x4 /* suspended */, null, out outRead);
         if (!AssignProcessToJobObject(job, child.Process)) { TerminateProcess(child.Process, 1); throw new Win32Exception(); }
         ResumeThread(child.Thread);
 
@@ -110,11 +120,33 @@ static class PoolHelper
         orders.IsBackground = true;
         orders.Start();
 
+        // A hidden desktop does not mute. What makes sound anyway is stopped, and the pool does not try it on another PC.
+        bool loud = false;
+        var ear = new Thread(() =>
+        {
+            while (true)
+            {
+                Thread.Sleep(200);
+                try
+                {
+                    var mine = new HashSet<int>(JobProcesses(job));
+                    if (!Sound(id => mine.Contains(id))) continue;
+                }
+                catch { continue; }
+                loud = true;
+                TerminateJobObject(job, 9003);
+                return;
+            }
+        });
+        ear.IsBackground = true;
+        ear.Start();
+
         WaitForSingleObject(child.Process, 0xFFFFFFFF);
         uint code;
         GetExitCodeProcess(child.Process, out code);
         TerminateJobObject(job, 1);  // whatever the job left running
         reader.Join(5000);
+        if (loud) { Say("O stopped because it made sound"); code = 9003; }
         Say("X " + code);
         return 0;
     }
@@ -309,13 +341,15 @@ static class PoolHelper
             SYSTEM_POWER_STATUS power;
             GetSystemPowerStatus(out power);
             int state;
+            bool sound = false;
+            try { sound = Sound(id => !pool.Contains(id) && !inJobs.Contains(id)); } catch { }
             bool full = SHQueryUserNotificationState(out state) == 0 && state >= 2 && state <= 4;
             Say(string.Format(CultureInfo.InvariantCulture,
-                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10} own_ram={11} cpu_temp={12} gpu_temp={13} top_cpu={14:0} top={15}",
+                "L cpu={0:0} user_cpu={1:0} gpu={2:0} user_gpu={3:0} ram_free={4} ram_total={5} idle={6} full={7} ac={8} battery={9} cores={10} own_ram={11} cpu_temp={12} gpu_temp={13} top_cpu={14:0} sound={16} top={15}",
                 cpu, cpu - mine, gpuAll, Math.Max(0, gpuAll - gpuOwn), mem.AvailPhys >> 20, mem.TotalPhys >> 20,
                 unchecked((uint)Environment.TickCount - last.Time) / 1000, full ? 1 : 0, power.Ac == 0 ? 0 : 1,
                 power.Percent == 255 ? 100 : power.Percent, Environment.ProcessorCount, Memory(pool),
-                cpuTemp, gpuTemp, Math.Min(100, topCpu), Uri.EscapeDataString(top)));
+                cpuTemp, gpuTemp, Math.Min(100, topCpu), Uri.EscapeDataString(top), sound ? 1 : 0));
         }
     }
 
@@ -373,6 +407,57 @@ static class PoolHelper
     }
 
     // Windows' virus scanner and search index. They get busy because of the files that jobs make, and nobody waits for them.
+    // Is one of these programs making sound now? Changes nothing: muting would stay with a program, also when its owner starts it later.
+    static bool Sound(Predicate<int> who)
+    {
+        IDevices devices;
+        int count;
+        if (((IDeviceEnumerator)new DeviceEnumerator()).EnumAudioEndpoints(0, 1, out devices) != 0 || devices.GetCount(out count) != 0) return false;
+        for (int i = 0; i < count; i++)
+        {
+            IDevice device;
+            object manager;
+            ISessions sessions;
+            int n;
+            Guid want = typeof(ISessionManager).GUID;
+            if (devices.Item(i, out device) != 0 || device.Activate(ref want, 23, IntPtr.Zero, out manager) != 0) continue;
+            if (((ISessionManager)manager).GetSessionEnumerator(out sessions) != 0 || sessions.GetCount(out n) != 0) continue;
+            for (int j = 0; j < n; j++)
+            {
+                ISession session;
+                int id;
+                float peak;
+                if (sessions.GetSession(j, out session) != 0) continue;
+                // 0 are the sounds of Windows itself.
+                session.GetProcessId(out id);
+                if (id != 0 && who(id) && ((IMeter)session).GetPeakValue(out peak) == 0 && peak > 0.0005f) return true;
+            }
+        }
+        return false;
+    }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class DeviceEnumerator { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDeviceEnumerator { [PreserveSig] int EnumAudioEndpoints(int flow, int state, out IDevices devices); }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDevices { [PreserveSig] int GetCount(out int n); [PreserveSig] int Item(int i, out IDevice device); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDevice { [PreserveSig] int Activate(ref Guid id, int context, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISessionManager { [PreserveSig] int a(); [PreserveSig] int b(); [PreserveSig] int GetSessionEnumerator(out ISessions sessions); }
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISessions { [PreserveSig] int GetCount(out int n); [PreserveSig] int GetSession(int i, out ISession session); }
+    // The first eleven are only there to keep the places.
+    [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISession
+    {
+        [PreserveSig] int a(); [PreserveSig] int b(); [PreserveSig] int c(); [PreserveSig] int d(); [PreserveSig] int e(); [PreserveSig] int f();
+        [PreserveSig] int g(); [PreserveSig] int h(); [PreserveSig] int i(); [PreserveSig] int j(); [PreserveSig] int k();
+        [PreserveSig] int GetProcessId(out int id);
+    }
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMeter { [PreserveSig] int GetPeakValue(out float peak); }
+
     static readonly HashSet<string> Aside = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         { "MsMpEng.exe", "SearchIndexer.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe" };
 

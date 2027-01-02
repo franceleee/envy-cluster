@@ -1,9 +1,10 @@
 # Hands work to the Envy Pool, which picks the PC for each piece. Works on every PC of the pool, starts it if it is not running.
 #   pool run "cargo test"                       any command, in a copy of the folder you are in. Prints what it said, files it made come back
 #   pool run "python render.py {item}" -Items a,b,c     one piece per item, spread over the PCs
-#     -Cores 4 -RamMB 1500 -Gpu                 what one piece needs
+#     -Cores 4 -RamMB 1500 -Gpu                 what one piece needs. -Nvidia: only on the desktop, for CUDA and the like
 #     -Out target\release\app.exe               also bring back this, from a folder that is normally left out (target, node_modules, ...)
 #   pool check                                  compiles Phloem, then runs all its Rust tests and Godot checks
+#     -Only rust,panel                          only these. -MaxWait 60: gives up (exit code 75) when no PC starts on it in that time
 #   pool build                                  compiles Phloem and puts the library in that folder
 #   pool shots -Name all23 -Cell 480 -Columns 4 -Jobs ceiba_pentandra@1460,cocos_nucifera@1460
 #     (for a folder you are not in: -SourceDir E:\dev\ai_clones\Phloem)
@@ -26,6 +27,9 @@ param(
     [int]$Cores,
     [int]$RamMB,
     [switch]$Gpu,
+    [switch]$Nvidia,
+    [string[]]$Only,
+    [int]$MaxWait,
     [string]$SourceDir,
     [switch]$NoWait
 )
@@ -36,7 +40,7 @@ $root = @($PSScriptRoot, "E:\dev\envy-pool", "E:\dev\worker\envy-pool", "C:\dev\
 if (-not $root) { throw "Envy Pool is not installed on this PC." }
 $url = "http://127.0.0.1:4747"
 # Started with -File, a list arrives as one text.
-$Jobs, $Items, $Out = foreach ($list in $Jobs, $Items, $Out) { , @($list | Where-Object { $_ } | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+$Jobs, $Items, $Out, $Only = foreach ($list in $Jobs, $Items, $Out, $Only) { , @($list | Where-Object { $_ } | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 
 function Invoke-Pool([string]$Method, [string]$Path, $Body) {
     $web = New-Object Net.WebClient
@@ -70,15 +74,28 @@ function Find-Phloem([string]$From) {
 
 # Waits for batches to end, and returns them.
 function Wait-Batch([string[]]$Ids, [string]$Title) {
+    $since = Get-Date; $told = $false; $began = $false
     do {
         Start-Sleep -Milliseconds 500
-        $b = @((Invoke-Pool GET state).batches | Where-Object { $_.id -in $Ids })
+        $s = Invoke-Pool GET state
+        $b = @($s.batches | Where-Object { $_.id -in $Ids })
+        if ($b.tasks | Where-Object { $_.status -ne "queued" }) { $began = $true }
+        $waited = ((Get-Date) - $since).TotalSeconds
+        if (-not $began -and $MaxWait -and $waited -gt $MaxWait) {
+            foreach ($id in $Ids) { try { $null = Invoke-Pool POST "batches/$id/cancel" @{} } catch { } }
+            Write-Host "[Envy Pool: no PC could start on this in $MaxWait seconds. $(Get-Why $s)]"; exit 75
+        }
+        if (-not $began -and -not $told -and $waited -gt 10) { $told = $true; Write-Host "[Envy Pool: waiting for a PC. $(Get-Why $s)]" }
         if (-not $b) { throw "The pool does not know $Ids any more" }
         $done = ($b | Measure-Object done -Sum).Sum; $count = ($b | Measure-Object count -Sum).Sum
         Write-Progress "Envy Pool: $Title" -Status "$done of $count" -PercentComplete (100 * $done / $count)
     } while ($b.status | Where-Object { $_ -in "working", "finishing" })
     Write-Progress "Envy Pool: $Title" -Completed
     $b
+}
+
+function Get-Why($State) {
+    (@($State.nodes) | ForEach-Object { "$($_.hostname): $(if (-not $_.report) { 'off' } elseif (-not $_.on) { 'turned off for jobs' } elseif ($_.used) { $_.used } else { $_.mode })" }) -join ", "
 }
 
 function Get-Who($Batches) { ($Batches.tasks | Where-Object status -eq "done" | Group-Object node | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ", " }
@@ -113,7 +130,7 @@ switch ($Command) {
     "run" {
         if (-not $Target) { throw 'Give the command in quotes, such as pool run "cargo test"' }
         $dir = if ($SourceDir) { (Resolve-Path $SourceDir).ProviderPath } else { (Get-Location).ProviderPath }
-        $needs = @{ gpu = [bool]$Gpu }
+        $needs = @{ gpu = [bool]($Gpu -or $Nvidia); nvidia = [bool]$Nvidia }
         # One command may use many threads by itself. Many pieces are better off side by side.
         if ($Cores) { $needs.cores = $Cores } elseif ($Items) { $needs.cores = 2 }; if ($RamMB) { $needs.ram_mb = $RamMB }
         if (-not $Name) { $Name = (($Target -replace '[^\w.-]+', '-').Trim("-_.") + "-").Substring(0, [Math]::Min(40, ($Target -replace '[^\w.-]+', '-').Trim("-_.").Length)); if (-not $Name) { $Name = "run" } }
@@ -139,7 +156,7 @@ switch ($Command) {
     { $_ -in "on", "off" } { Invoke-Pool POST "nodes/$Target" @{ on = $Command -eq "on" } | Out-Null; "$Target is $Command." }
     "status" {
         $s = Invoke-Pool GET state
-        $s.nodes | Select-Object @{ n = "PC"; e = { $_.hostname } }, @{ n = "Mode"; e = { if ($_.on) { $_.mode } else { "off" } } }, @{ n = "Jobs"; e = { $_.jobs } },
+        $s.nodes | Select-Object @{ n = "PC"; e = { $_.hostname } }, @{ n = "Mode"; e = { if ($_.on) { $_.mode } else { "off" } } }, @{ n = "Jobs"; e = { $_.jobs } }, @{ n = "Left alone because"; e = { $_.used } },
             @{ n = "Threads"; e = { "$($_.cores_used) of $($_.cores_may)" } }, @{ n = "CPU %"; e = { $_.report.cpu } }, @{ n = "Free GB"; e = { if ($_.report) { [math]::Round($_.report.ram_free / 1024, 1) } } } | Format-Table
         $s.batches | Select-Object -First 10 id, name, status, done, count, error | Format-Table
     }
@@ -168,11 +185,14 @@ switch ($Command) {
         $title = if ($Name) { $Name } else { "check" }
         $godot = @((Get-ChildItem "$project\godot_demo\tests\verify_*.gd").BaseName)
         if (-not $godot) { throw "There are no Godot checks in $project\godot_demo\tests" }
+        $tests = -not $Only -or "rust" -in $Only
+        if ($Only) { $godot = @($godot | Where-Object { ($_ -replace "^verify_") -in $Only }) }
+        if (-not $tests -and -not $godot) { throw "There is no check named $($Only -join ', ')" }
         $slow = if (Test-Path "$root\data\phloem-slow-tests.txt") { [IO.File]::ReadAllText("$root\data\phloem-slow-tests.txt") } else { "none" }
         # The Godot checks first: only two at a time per PC.
         $ids = @(
-            (Invoke-Pool POST batches @{ type = "phloem-godot"; name = "$title-godot"; project = $project; items = $godot }).id
-            (Invoke-Pool POST batches @{ type = "phloem-tests"; name = "$title-tests"; project = $project; items = @(1..$shares | ForEach-Object { "Tests $_ of $shares" }); params = @{ slow = $slow } }).id
+            if ($godot) { (Invoke-Pool POST batches @{ type = "phloem-godot"; name = "$title-godot"; project = $project; items = $godot }).id }
+            if ($tests) { (Invoke-Pool POST batches @{ type = "phloem-tests"; name = "$title-tests"; project = $project; items = @(1..$shares | ForEach-Object { "Tests $_ of $shares" }); params = @{ slow = $slow } }).id }
         )
         if ($NoWait) { "Batches $($ids -join ' and ') are handed in."; return }
         $b = Wait-Batch $ids $title

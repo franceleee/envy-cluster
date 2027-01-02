@@ -51,7 +51,9 @@ defmodule Pool.Usage do
       why && String.slice(why, 0, 200),
       a.id,
       a.made,
-      a.gpu
+      a.gpu,
+      # Why this PC got it, since 0.4.0.
+      a[:why]
     ])
 
     {:noreply, list}
@@ -153,7 +155,7 @@ defmodule Pool.Usage do
         jobs =
           for {"j", at, [batch, type, item, home, cores, seconds, result, why | more]} <- lines do
             # Up to 0.2.0 this was not written down.
-            [id, made, gpu] = if more == [], do: [nil, nil, type in ["phloem-godot", "godot-shots"]], else: more
+            [id, made, gpu | rest] = if more == [], do: [nil, nil, type in ["phloem-godot", "godot-shots"]], else: more
 
             %{
               at: at,
@@ -168,7 +170,8 @@ defmodule Pool.Usage do
               why: why,
               id: id,
               made: made,
-              gpu: gpu
+              gpu: gpu,
+              here: List.first(rest)
             }
           end
 
@@ -194,6 +197,19 @@ defmodule Pool.Usage do
       {item, Enum.at(last, div(length(last), 2))}
     end)
   end
+
+  @doc "How much each PC worked for the pool in the last 7 days, in seconds of all its threads: `%{pc => seconds}`."
+  def worn do
+    today = NaiveDateTime.local_now() |> NaiveDateTime.to_date()
+
+    for {pc, data} <- read(Date.add(today, -6), today), into: %{} do
+      threads = Enum.find_value(Enum.reverse(data.minutes), 8, fn {_, values} -> Enum.at(values, 7) end)
+      {pc, work(data.jobs) / max(threads, 1)}
+    end
+  end
+
+  @doc "Seconds of work, times the threads it was given."
+  def work(jobs), do: jobs |> Enum.map(&(&1.seconds * &1.cores)) |> Enum.sum()
 
   @doc "The start of a day here, in unix time."
   def unix(%Date{} = d) do

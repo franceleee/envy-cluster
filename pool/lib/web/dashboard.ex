@@ -136,7 +136,7 @@ defmodule Pool.Web.Dashboard do
             <tbody>
               <tr :for={t <- b.tasks}>
                 <td>{t.item}</td>
-                <td>{t.node && host(@view, t.node)}</td>
+                <td>{t.node && host(@view, t.node)}<span :if={t.node && t[:why]} class="small">{t.why}</span></td>
                 <td>{task(t, @view)}</td>
                 <td class="num">{t.seconds && Float.round(t.seconds / 1, 1)}</td>
               </tr>
@@ -191,7 +191,7 @@ defmodule Pool.Web.Dashboard do
   defp state(%{on: false} = n), do: "Finishing #{count(n.jobs, "job")}, then off"
   defp state(%{mode: :busy} = n), do: "In heavy use" <> waits(n)
   defp state(%{mode: :battery} = n), do: "On battery" <> waits(n)
-  defp state(%{mode: :light} = n), do: "In use, the pool may take #{n.cores_may} of #{n.report.cores} threads" <> jobs(n)
+  defp state(%{mode: :light} = n), do: "Left alone, because #{n[:used] || "somebody uses it"}" <> jobs(n) <> if(n.paused > 0, do: ", #{n.paused} paused", else: "")
   defp state(%{mode: :free} = n), do: "Free, the pool may take #{n.cores_may} of #{n.report.cores} threads" <> jobs(n)
 
   defp waits(%{paused: 0}), do: ", gets no jobs now"
